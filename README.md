@@ -51,7 +51,8 @@ tab file with no line in the index (a tab closed on purpose). A lost or broken i
 an untitled tab.
 
 One Notes per account: the first holds a lock in that folder and listens on `$XDG_RUNTIME_DIR/yggdrasil-notes.sock` (mode 0600).
-A second start sends its files there (absolute paths only, at most 64) and leaves.
+A second start sends its files there (absolute paths only, at most 64) and leaves. If the Notes that holds the lock does not
+answer within three seconds, the second start says so and leaves too: a second window would write over the same tabs.
 
 ## Why rich text cannot get through
 

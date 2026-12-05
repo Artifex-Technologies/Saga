@@ -932,6 +932,11 @@ fn main() -> ExitCode {
     let first = match store.prepare().and_then(|()| instance::start(store.dir(), &instance::socket_path(store.dir()), &files)) {
         Ok(instance::Start::Handed) => return ExitCode::SUCCESS,
         Ok(instance::Start::First(f)) => Some(f),
+        // a Notes holds the tabs but does not take the files: a second window writing the same tabs would undo its work
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            eprintln!("yggdrasil-notes: {e}");
+            return ExitCode::FAILURE;
+        }
         Err(e) => {
             eprintln!("yggdrasil-notes: {}: {e}", store.dir().display());
             None
