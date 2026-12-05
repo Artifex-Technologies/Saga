@@ -1,0 +1,165 @@
+//! The files a tab is opened from and saved to, and the desktop's file chooser for picking them.
+
+use crate::cache::{self, Stamp};
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+/// Larger files are not opened: a page that size is not a note, and the editor lays out the whole text at each change.
+pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+pub struct Read {
+    pub text: String,
+    pub crlf: bool,
+    pub bom: bool,
+    pub stamp: Option<Stamp>,
+}
+
+/// A text file: UTF-8 without NUL bytes. CR LF line ends and a byte order mark are taken off (and put back by `write`).
+pub fn read(path: &Path) -> Result<Read, String> {
+    let name = path.display();
+    let meta = fs::metadata(path).map_err(|e| format!("Cannot open {name}: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("{name} is a folder"));
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(format!("{name} is too big for Notes ({} MB)", meta.len() >> 20));
+    }
+    let stamp = Stamp::of(path);
+    let bytes = fs::read(path).map_err(|e| format!("Cannot open {name}: {e}"))?;
+    let text = match String::from_utf8(bytes) {
+        Ok(t) if !t.contains('\0') => t,
+        _ => return Err(format!("{name} is not plain text (UTF-8)")),
+    };
+    let (bom, text) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest.to_string()),
+        None => (false, text),
+    };
+    let crlf = text.contains("\r\n");
+    let text = if crlf { text.replace("\r\n", "\n") } else { text };
+    Ok(Read { text, crlf, bom, stamp })
+}
+
+/// Saves by writing a new copy beside the file (flushed to the disk) and renaming it over the file, so a crash never leaves
+/// half a file; the file keeps its permissions. Where the folder cannot take a new file, the file itself is written.
+pub fn write(path: &Path, text: &str, crlf: bool, bom: bool) -> Result<Option<Stamp>, String> {
+    let mut out = String::with_capacity(text.len() + 3);
+    if bom {
+        out.push('\u{feff}');
+    }
+    if crlf {
+        out.push_str(&text.replace('\n', "\r\n"));
+    } else {
+        out.push_str(text);
+    }
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = target.parent().unwrap_or(Path::new("/"));
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mode = fs::metadata(&target).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
+    let failed = |e: std::io::Error| format!("Not saved: {e}");
+    match cache::stage(dir, &format!(".{name}.notes-{}.tmp", std::process::id()), out.as_bytes(), mode) {
+        Ok(tmp) => cache::publish(&tmp, &target).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            failed(e)
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => fs::write(&target, out).map_err(failed)?,
+        Err(e) => return Err(failed(e)),
+    }
+    Ok(Stamp::of(&target))
+}
+
+/// The name offered when an untitled tab is saved: its title, without what a file name cannot hold.
+pub fn suggested_name(title: &str) -> String {
+    let base: String = title.trim_end_matches('…').chars().filter(|c| !c.is_control() && *c != '/').collect();
+    let base = base.trim().trim_start_matches('.');
+    format!("{}.txt", if base.is_empty() { "Untitled" } else { base })
+}
+
+/// The desktop's file chooser (the FileChooser portal; in Yggdrasil it is Minos), as Saga MD and the Event Viewer ask it:
+/// `OpenFile` for files to open, or `SaveFile` (given a name and a folder) for where to save. The files chosen; none when it
+/// was cancelled.
+pub fn choose(save: Option<(&str, Option<&Path>)>) -> Result<Vec<PathBuf>, String> {
+    use std::collections::HashMap;
+    use zbus::zvariant::{OwnedValue, Value};
+    let conn = zbus::blocking::Connection::session().map_err(|e| format!("No file chooser: {e}"))?;
+    let token = format!("yggdrasil_notes_{}", std::process::id());
+    let sender = conn.unique_name().map(|n| n.trim_start_matches(':').replace('.', "_")).unwrap_or_default();
+    let request = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+    let proxy = zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", request, "org.freedesktop.portal.Request")
+        .map_err(|e| e.to_string())?;
+    let mut answers = proxy.receive_signal("Response").map_err(|e| e.to_string())?;
+    let filters: Vec<(&str, Vec<(u32, &str)>)> = vec![("Text files", vec![(0, "*.txt"), (1, "text/plain")]), ("All files", vec![(0, "*")])];
+    let mut opts: HashMap<&str, Value> = HashMap::new();
+    opts.insert("handle_token", Value::from(token.as_str()));
+    opts.insert("filters", Value::from(filters));
+    let (method, title) = match save {
+        Some((name, folder)) => {
+            opts.insert("current_name", Value::from(name));
+            if let Some(f) = folder {
+                // a byte string ending in NUL, as the portal takes a folder
+                opts.insert("current_folder", Value::from([f.as_os_str().as_bytes(), b"\0"].concat()));
+            }
+            ("SaveFile", "Save as")
+        }
+        None => {
+            opts.insert("multiple", Value::from(true));
+            ("OpenFile", "Open")
+        }
+    };
+    conn.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        "/org/freedesktop/portal/desktop",
+        Some("org.freedesktop.portal.FileChooser"),
+        method,
+        &("", title, opts),
+    )
+    .map_err(|e| format!("The file chooser could not be opened: {e}"))?;
+    let Some(msg) = answers.next() else { return Ok(vec![]) };
+    let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().map_err(|e| e.to_string())?;
+    if code != 0 {
+        return Ok(vec![]);
+    }
+    let uris: Vec<String> = results.get("uris").and_then(|v| Vec::<String>::try_from(v.clone()).ok()).unwrap_or_default();
+    Ok(yggdrasil_ui::dnd::parse_uri_list(&uris.join("\n")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::tests::Scratch;
+
+    #[test]
+    fn line_ends_and_the_byte_order_mark_come_back_on_save() {
+        let d = Scratch::new("files");
+        let p = d.0.join("win.txt");
+        fs::write(&p, "\u{feff}one\r\ntwo\r\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
+        let r = read(&p).unwrap();
+        assert_eq!((r.text.as_str(), r.crlf, r.bom), ("one\ntwo\n", true, true));
+        let stamp = write(&p, "one\ntwo\nthree\n", r.crlf, r.bom).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "\u{feff}one\r\ntwo\r\nthree\r\n");
+        assert_eq!(stamp, Stamp::of(&p));
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
+        assert!(fs::read_dir(&d.0).unwrap().count() == 1, "no temporary file is left");
+    }
+
+    #[test]
+    fn binary_files_and_folders_are_not_opened() {
+        let d = Scratch::new("binary");
+        let p = d.0.join("x.bin");
+        fs::write(&p, [0x66, 0x00, 0x67]).unwrap();
+        assert!(read(&p).err().unwrap().contains("not plain text"));
+        fs::write(&p, [0xff, 0xfe, 0x41]).unwrap();
+        assert!(read(&p).err().unwrap().contains("not plain text"));
+        assert!(read(&d.0).err().unwrap().contains("is a folder"));
+    }
+
+    #[test]
+    fn an_untitled_tab_is_offered_under_its_title() {
+        assert_eq!(suggested_name("Shopping list"), "Shopping list.txt");
+        assert_eq!(suggested_name("a/b: notes…"), "ab: notes.txt");
+        assert_eq!(suggested_name("..."), "Untitled.txt");
+        assert_eq!(suggested_name("Untitled"), "Untitled.txt");
+    }
+}

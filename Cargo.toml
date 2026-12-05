@@ -1,0 +1,21 @@
+[package]
+name = "yggdrasil-notes"
+version = "0.1.0"
+edition = "2021"
+description = "Notes: tabs of plain text, every tab kept on disk as you type"
+license = "MPL-2.0"
+
+[[bin]]
+name = "yggdrasil-notes"
+path = "src/main.rs"
+
+[dependencies]
+yggdrasil-conf = { path = "../yggdrasil-conf" }
+yggdrasil-ui = { path = "../yggdrasil-ui" }
+# eframe's features as packages/yggdrasil-ui/Cargo.toml lists them (no system_fonts, no winit title bars)
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }
+# the index of the tabs kept on disk (cache.rs)
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+# the desktop's file chooser (the FileChooser portal), asked as Saga MD and the Event Viewer ask it (files.rs)
+zbus = "5"

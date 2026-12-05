@@ -1,0 +1,1139 @@
+//! Notes, Yggdrasil's notepad, after Windows 11's Notepad: tabs of plain text, every one kept on disk as you type, saved to a
+//! file or not, named or untitled (cache.rs). Closing the window never asks to save: the tabs come back after closing, a
+//! restart, logging off and on, an update or a crash. Paste is always plain text (clean.rs). There is one window: starting
+//! Notes again, or opening a file with it, brings that window to the front with the file in a tab (instance.rs).
+//!
+//! Light: nothing runs while nothing changes. The window is drawn on input only; the cache is written by a thread of its own
+//! half a second after the last change (and at least every two seconds while changes keep coming); besides that only the Undo
+//! bar's and a message's end wake it.
+
+mod cache;
+mod clean;
+mod files;
+mod find;
+mod instance;
+mod session;
+
+use cache::Store;
+use eframe::egui::{
+    self,
+    text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat},
+    vec2, Align, Button, CornerRadius, FontFamily, FontId, Frame, Key, Layout, Margin, Modifiers, RichText, ScrollArea, Sense, TextEdit,
+    ViewportCommand,
+};
+use session::{Notice, Session, DEFAULT_FONT_SIZE};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+use yggdrasil_ui::chrome;
+use yggdrasil_ui::theme::{self, Palette};
+
+const APP_ID: &str = "yggdrasil-notes";
+const APP_NAME: &str = "Notes";
+/// The cache is written this long after the last change, and at least this often while changes keep coming.
+const WRITE_AFTER: Duration = Duration::from_millis(500);
+const WRITE_AT_LEAST: Duration = Duration::from_secs(2);
+/// How long a message (Saved, a file that could not be opened) stays in the status bar.
+const NOTE_FOR: Duration = Duration::from_secs(4);
+/// A tab's title in the strip, at most this long.
+const TAB_CHARS: usize = 22;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    New,
+    Close(usize),
+    Activate(usize),
+    Cycle(bool),
+    Reopen,
+    Open,
+    Save,
+    SaveAs,
+    CloseWindow,
+    Find,
+    Replace,
+    CloseFind,
+    FindStep(bool),
+    ReplaceOne,
+    ReplaceAll,
+    ZoomBy(f32),
+    ZoomReset,
+    Wrap,
+    Mono,
+    KeepMine,
+    Reload,
+}
+
+/// Find (Ctrl+F) and replace (Ctrl+H), in the tab in front.
+struct FindBar {
+    query: String,
+    with: String,
+    case: bool,
+    replace: bool,
+    hits: Vec<find::Match>,
+    current: usize,
+    /// What `hits` were found for: the tab, its text's generation, the query and the case switch.
+    key: Option<(u64, u64, String, bool)>,
+    /// Where the next search starts (after a replacement), instead of the cursor.
+    from: Option<usize>,
+    focus: bool,
+    jump: bool,
+}
+
+/// What the file chooser answered.
+enum Picked {
+    Open(Vec<PathBuf>),
+    SaveAs(u64, PathBuf),
+    Failed(String),
+}
+
+/// The cache's writer: a thread asleep until it is given a job.
+struct Saver {
+    tx: Option<mpsc::Sender<cache::Job>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    failed: Arc<Mutex<Option<String>>>,
+}
+
+impl Saver {
+    fn start(store: Store, ctx: egui::Context) -> Saver {
+        let (tx, rx) = mpsc::channel::<cache::Job>();
+        let failed = Arc::new(Mutex::new(None));
+        let f = failed.clone();
+        let thread = std::thread::Builder::new()
+            .name("notes-cache".into())
+            .spawn(move || {
+                for job in rx {
+                    if let Err(e) = store.apply(&job) {
+                        *f.lock().unwrap() = Some(e.to_string());
+                        ctx.request_repaint();
+                    }
+                }
+            })
+            .ok();
+        Saver { tx: Some(tx), thread, failed }
+    }
+
+    fn send(&self, job: cache::Job) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(job);
+        }
+    }
+
+    fn failed(&self) -> Option<String> {
+        self.failed.lock().unwrap().take()
+    }
+
+    /// Returns once every job given is written.
+    fn finish(&mut self) {
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct App {
+    s: Session,
+    saver: Saver,
+    _instance: Option<instance::Guard>,
+    /// Files other starts of Notes handed over, one list per start.
+    inbox: Arc<Mutex<Vec<Vec<PathBuf>>>>,
+    picked: Arc<Mutex<Option<Picked>>>,
+    picking: bool,
+    dark: bool,
+    accent: Option<[u8; 3]>,
+    find: Option<FindBar>,
+    note: Option<(String, Instant)>,
+    had_focus: bool,
+    focus_editor: bool,
+    title: String,
+    seen_rev: u64,
+    last_change: Instant,
+    pending_since: Option<Instant>,
+    /// Input held for the next frame (`split_input`).
+    held: Vec<egui::Event>,
+}
+
+impl App {
+    fn new(ctx: &egui::Context, store: Store, s: Session, first: Option<instance::First>) -> App {
+        // Ctrl+plus and minus size the text, not the whole window
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let inbox: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::default();
+        let instance = first.map(|f| {
+            let (inbox, ctx) = (inbox.clone(), ctx.clone());
+            f.serve(move |files| {
+                inbox.lock().unwrap().push(files);
+                ctx.request_repaint();
+            })
+        });
+        App {
+            saver: Saver::start(store, ctx.clone()),
+            seen_rev: s.rev(),
+            s,
+            _instance: instance,
+            inbox,
+            picked: Arc::default(),
+            picking: false,
+            dark: true,
+            accent: None,
+            find: None,
+            note: None,
+            had_focus: false,
+            focus_editor: true,
+            title: String::new(),
+            last_change: Instant::now(),
+            pending_since: None,
+            held: Vec::new(),
+        }
+    }
+
+    /// This frame's input, with what came in since the last frame before it. A key that acts on the window (a new tab, another
+    /// tab, save, find) goes first in a frame of its own, and what follows it waits for the next frame: the keys act before the
+    /// text box reads the frame's input, so without the cut, letters typed just before Ctrl+T would land in the new tab, and
+    /// two Ctrl+T in one frame would open one tab.
+    fn split_input(&mut self, events: &mut Vec<egui::Event>) {
+        if !self.held.is_empty() {
+            events.splice(0..0, std::mem::take(&mut self.held));
+        }
+        if let Some(cut) = frame_cut(events) {
+            self.held = events.split_off(cut);
+        }
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.note = Some((text.into(), Instant::now()));
+    }
+
+    fn open(&mut self, path: &Path) {
+        match self.s.open(path) {
+            Ok(()) => self.focus_editor = true,
+            Err(e) => self.say(e),
+        }
+    }
+
+    fn save_to(&mut self, i: usize, path: PathBuf) {
+        let t = &self.s.tabs[i];
+        match files::write(&path, &t.text, t.crlf, t.bom) {
+            Ok(stamp) => {
+                self.s.saved(i, path, stamp);
+                self.say("Saved");
+            }
+            Err(e) => self.say(e),
+        }
+    }
+
+    /// The file chooser, on a thread of its own so the window keeps drawing: files to open, or where to save tab `save`.
+    fn pick(&mut self, ctx: &egui::Context, save: Option<usize>) {
+        if self.picking {
+            return;
+        }
+        self.picking = true;
+        let save = save.map(|i| {
+            let t = &self.s.tabs[i];
+            let name = t.path.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+            (
+                t.id,
+                name.unwrap_or_else(|| files::suggested_name(&t.title())),
+                t.path.as_deref().and_then(Path::parent).map(Path::to_path_buf),
+            )
+        });
+        let (slot, ctx) = (self.picked.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let answer = match &save {
+                Some((id, name, folder)) => files::choose(Some((name, folder.as_deref()))).map(|p| match p.into_iter().next() {
+                    Some(p) => Picked::SaveAs(*id, p),
+                    None => Picked::Open(vec![]),
+                }),
+                None => files::choose(None).map(Picked::Open),
+            };
+            *slot.lock().unwrap() = Some(answer.unwrap_or_else(Picked::Failed));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Files handed over by other starts of Notes, and the file chooser's answer.
+    fn intake(&mut self, ctx: &egui::Context) {
+        let handed = std::mem::take(&mut *self.inbox.lock().unwrap());
+        for files in handed {
+            for f in files {
+                self.open(&f);
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        let Some(picked) = self.picked.lock().unwrap().take() else { return };
+        self.picking = false;
+        match picked {
+            Picked::Open(files) => {
+                for f in files {
+                    self.open(&f);
+                }
+            }
+            Picked::SaveAs(id, path) => {
+                if let Some(i) = self.s.tabs.iter().position(|t| t.id == id) {
+                    self.save_to(i, path);
+                }
+            }
+            Picked::Failed(e) => self.say(e),
+        }
+    }
+
+    fn keys(&self, ctx: &egui::Context) -> Vec<Act> {
+        let (cmd, cs, ctrl) = (Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT, Modifiers::CTRL);
+        let active = self.s.active;
+        let find_open = self.find.is_some();
+        let mut acts: Vec<Act> = ctx.input_mut(|i| {
+            // the ones with Shift first: Ctrl+S would also take Ctrl+Shift+S
+            [
+                (i.consume_key(cs, Key::S), Act::SaveAs),
+                (i.consume_key(cs, Key::T), Act::Reopen),
+                (i.consume_key(cs, Key::W), Act::CloseWindow),
+                (i.consume_key(ctrl | Modifiers::SHIFT, Key::Tab), Act::Cycle(false)),
+                (i.consume_key(Modifiers::SHIFT, Key::F3), Act::FindStep(false)),
+                (i.consume_key(cmd, Key::N) | i.consume_key(cmd, Key::T), Act::New),
+                (i.consume_key(cmd, Key::W), Act::Close(active)),
+                (i.consume_key(cmd, Key::S), Act::Save),
+                (i.consume_key(cmd, Key::O), Act::Open),
+                (i.consume_key(cmd, Key::F), Act::Find),
+                (i.consume_key(cmd, Key::H), Act::Replace),
+                (i.consume_key(ctrl, Key::Tab) | i.consume_key(ctrl, Key::PageDown), Act::Cycle(true)),
+                (i.consume_key(ctrl, Key::PageUp), Act::Cycle(false)),
+                (i.consume_key(Modifiers::NONE, Key::F3), Act::FindStep(true)),
+                (i.consume_key(cmd, Key::Plus) | i.consume_key(cmd, Key::Equals), Act::ZoomBy(1.1)),
+                (i.consume_key(cmd, Key::Minus), Act::ZoomBy(1.0 / 1.1)),
+                (i.consume_key(cmd, Key::Num0), Act::ZoomReset),
+                (i.consume_key(Modifiers::ALT, Key::Z), Act::Wrap),
+                (find_open && i.consume_key(Modifiers::NONE, Key::Escape), Act::CloseFind),
+            ]
+            .into_iter()
+            .filter_map(|(pressed, a)| pressed.then_some(a))
+            .collect()
+        });
+        // Ctrl+wheel and a pinch size the text too
+        let pinch = ctx.input(|i| i.zoom_delta());
+        if pinch != 1.0 {
+            acts.push(Act::ZoomBy(pinch));
+        }
+        acts
+    }
+
+    fn act(&mut self, ctx: &egui::Context, a: Act, now: Instant) {
+        let i = self.s.active;
+        match a {
+            Act::New => {
+                self.s.new_tab();
+                self.focus_editor = true;
+            }
+            Act::Close(t) => {
+                self.s.close(t, now);
+                self.focus_editor = true;
+            }
+            Act::Activate(t) => {
+                self.s.activate(t);
+                self.focus_editor = true;
+            }
+            Act::Cycle(forward) => {
+                self.s.cycle(forward);
+                self.focus_editor = true;
+            }
+            Act::Reopen => self.focus_editor |= self.s.undo_close(),
+            Act::Open => self.pick(ctx, None),
+            Act::Save => match self.s.tabs[i].path.clone() {
+                Some(p) => self.save_to(i, p),
+                None => self.pick(ctx, Some(i)),
+            },
+            Act::SaveAs => self.pick(ctx, Some(i)),
+            Act::CloseWindow => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Act::Find | Act::Replace => self.open_find(a == Act::Replace),
+            Act::CloseFind => {
+                // the editor takes the keyboard back with the current match selected
+                if let Some(m) = self.find.take().and_then(|f| f.hits.get(f.current).cloned()) {
+                    let t = &mut self.s.tabs[i];
+                    if m.chars.end <= t.text.chars().count() {
+                        t.cursor = [m.chars.end, m.chars.start];
+                        t.restore_view = true;
+                    }
+                }
+                self.focus_editor = true;
+            }
+            Act::FindStep(forward) => match &mut self.find {
+                Some(f) if !f.hits.is_empty() => {
+                    let n = f.hits.len();
+                    f.current = if forward { (f.current + 1) % n } else { (f.current + n - 1) % n };
+                    f.jump = true;
+                }
+                Some(_) => {}
+                None => self.open_find(false),
+            },
+            Act::ReplaceOne => self.replace_one(),
+            Act::ReplaceAll => self.replace_all(),
+            Act::ZoomBy(f) => self.s.set_font_size(self.s.font_size * f),
+            Act::ZoomReset => self.s.set_font_size(DEFAULT_FONT_SIZE),
+            Act::Wrap => self.s.toggle_wrap(),
+            Act::Mono => self.s.toggle_mono(),
+            Act::KeepMine => self.s.keep_mine(i),
+            Act::Reload => {
+                if let Err(e) = self.s.reload(i) {
+                    self.say(e);
+                }
+            }
+        }
+    }
+
+    fn open_find(&mut self, replace: bool) {
+        let t = &self.s.tabs[self.s.active];
+        let (a, b) = (t.cursor[0].min(t.cursor[1]), t.cursor[0].max(t.cursor[1]));
+        // a selection of a few words on one line is what is looked for
+        let picked: String = if b > a && b - a <= 200 { t.text.chars().skip(a).take(b - a).collect() } else { String::new() };
+        let f = self.find.get_or_insert_with(|| FindBar {
+            query: String::new(),
+            with: String::new(),
+            case: false,
+            replace,
+            hits: vec![],
+            current: 0,
+            key: None,
+            from: None,
+            focus: true,
+            jump: true,
+        });
+        if !picked.is_empty() && !picked.contains('\n') {
+            f.query = picked;
+        }
+        f.replace = replace;
+        f.focus = true;
+        f.jump = true;
+    }
+
+    fn replace_one(&mut self) {
+        let i = self.s.active;
+        let Some(f) = &mut self.find else { return };
+        let Some(m) = f.hits.get(f.current).cloned() else { return };
+        let mut text = self.s.tabs[i].text.clone();
+        if text.get(m.bytes.clone()).is_none() {
+            return;
+        }
+        text.replace_range(m.bytes.clone(), &f.with);
+        f.from = Some(m.chars.start + f.with.chars().count());
+        f.jump = true;
+        self.s.set_text(i, text);
+    }
+
+    fn replace_all(&mut self) {
+        let i = self.s.active;
+        let Some(f) = &self.find else { return };
+        let (text, n) = find::replace_all(&self.s.tabs[i].text, &f.query, &f.with, f.case);
+        if n > 0 {
+            self.s.set_text(i, text);
+        }
+        self.say(format!("{n} replaced"));
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let now = Instant::now();
+        ctx.input_mut(|i| clean::clean_events(&mut i.events));
+        for a in self.keys(&ctx) {
+            self.act(&ctx, a, now);
+        }
+        self.intake(&ctx);
+        if let Some(e) = self.saver.failed() {
+            self.s.rewrite_all();
+            self.say(format!("The tabs could not be kept on disk: {e}"));
+        }
+        // back in front: files another program changed meanwhile
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.had_focus {
+            self.s.check_files();
+        }
+        self.had_focus = focused;
+        self.s.expire(now);
+
+        let pal = theme::palette_for(self.dark, self.accent);
+        let mut acts = vec![];
+        self.tab_strip(ui, &pal, &mut acts);
+        self.menu_bar(ui, &pal, &mut acts);
+        self.notice_bar(ui, &pal, &mut acts);
+        self.find_bar(ui, &pal, &mut acts);
+        self.status_bar(ui, &pal);
+        self.undo_bar(ui, &pal, &mut acts);
+        if !acts.is_empty() {
+            for a in acts {
+                self.act(&ctx, a, now);
+            }
+            // the bars above were drawn before the change
+            ctx.request_repaint();
+        }
+        self.editor(ui, &pal);
+        chrome::outline(&ctx, &pal);
+        self.window_title(&ctx);
+        self.schedule(&ctx, now);
+    }
+
+    fn tab_strip(&self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        let strip = Frame::new().fill(pal.strip).inner_margin(Margin { left: 8, right: 8, top: 5, bottom: 0 });
+        egui::Panel::top("tabs").frame(strip).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let room = (ui.available_width() - chrome::controls_width() - 40.0).max(80.0);
+                ScrollArea::horizontal()
+                    .id_salt("tab-strip")
+                    .max_width(room)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (i, t) in self.s.tabs.iter().enumerate() {
+                                tab_button(ui, pal, t, i == self.s.active, i, acts);
+                            }
+                            let plus = ui.add(Button::new(RichText::new("+").size(17.0)).frame(false));
+                            if plus.on_hover_text("New tab (Ctrl+T)").accessible_name("New tab").clicked() {
+                                acts.push(Act::New);
+                            }
+                        });
+                    });
+                chrome::drag_area(ui, ui.available_width() - chrome::controls_width());
+                chrome::window_controls(ui, pal);
+            });
+        });
+    }
+
+    fn menu_bar(&self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        let (active, wrap, mono, closed) = (self.s.active, self.s.wrap, self.s.mono, self.s.closed.is_some());
+        egui::Panel::top("menus").frame(Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(6, 3))).show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    item(ui, acts, "New tab", "Ctrl+N", Act::New);
+                    item(ui, acts, "Open…", "Ctrl+O", Act::Open);
+                    item(ui, acts, "Save", "Ctrl+S", Act::Save);
+                    item(ui, acts, "Save as…", "Ctrl+Shift+S", Act::SaveAs);
+                    ui.separator();
+                    item(ui, acts, "Close tab", "Ctrl+W", Act::Close(active));
+                    if closed {
+                        item(ui, acts, "Reopen closed tab", "Ctrl+Shift+T", Act::Reopen);
+                    }
+                    item(ui, acts, "Close window", "Ctrl+Shift+W", Act::CloseWindow);
+                });
+                ui.menu_button("Edit", |ui| {
+                    item(ui, acts, "Find", "Ctrl+F", Act::Find);
+                    item(ui, acts, "Find next", "F3", Act::FindStep(true));
+                    item(ui, acts, "Find previous", "Shift+F3", Act::FindStep(false));
+                    item(ui, acts, "Replace", "Ctrl+H", Act::Replace);
+                });
+                ui.menu_button("View", |ui| {
+                    item(ui, acts, "Zoom in", "Ctrl+Plus", Act::ZoomBy(1.1));
+                    item(ui, acts, "Zoom out", "Ctrl+Minus", Act::ZoomBy(1.0 / 1.1));
+                    item(ui, acts, "Default zoom", "Ctrl+0", Act::ZoomReset);
+                    ui.separator();
+                    let (mut w, mut m) = (wrap, mono);
+                    if ui.checkbox(&mut w, "Word wrap (Alt+Z)").clicked() {
+                        acts.push(Act::Wrap);
+                    }
+                    if ui.checkbox(&mut m, "Monospace font").clicked() {
+                        acts.push(Act::Mono);
+                    }
+                });
+            });
+        });
+    }
+
+    fn notice_bar(&self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        let t = &self.s.tabs[self.s.active];
+        let Some(n) = t.notice else { return };
+        let name = t.title();
+        egui::Panel::top("notice").frame(Frame::new().fill(pal.hover).inner_margin(Margin::symmetric(14, 7))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, pal.amber);
+                match n {
+                    Notice::Changed => {
+                        ui.label(format!("{name} was changed by another program since your edits here."));
+                        if ui.button("Keep mine").on_hover_text("Keep this text; saving writes it over the file").clicked() {
+                            acts.push(Act::KeepMine);
+                        }
+                        if ui.button("Reload").on_hover_text("Show the file as it is now; the edits here go").clicked() {
+                            acts.push(Act::Reload);
+                        }
+                    }
+                    Notice::Missing => {
+                        ui.label(format!("{name} is no longer there. The text is kept here, and saving writes the file again."));
+                        if ui.button("OK").clicked() {
+                            acts.push(Act::KeepMine);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        let Some(f) = &mut self.find else { return };
+        let t = &self.s.tabs[self.s.active];
+        let key = (t.id, t.generation, f.query.clone(), f.case);
+        if f.key.as_ref() != Some(&key) {
+            f.hits = find::find_all(&t.text, &f.query, f.case);
+            f.current = find::first_from(&f.hits, f.from.take().unwrap_or(t.cursor[0].min(t.cursor[1])));
+            f.key = Some(key);
+        }
+        egui::Panel::top("find").frame(Frame::new().fill(pal.field).inner_margin(Margin::symmetric(12, 6))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let r = ui.add(TextEdit::singleline(&mut f.query).hint_text("Find").desired_width(240.0)).accessible_name("Find");
+                if std::mem::take(&mut f.focus) {
+                    r.request_focus();
+                }
+                f.jump |= r.changed();
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    acts.push(Act::FindStep(!ui.input(|i| i.modifiers.shift)));
+                    f.focus = true;
+                }
+                let count = match (f.query.is_empty(), f.hits.len()) {
+                    (true, _) => String::new(),
+                    (false, 0) => "No matches".into(),
+                    (false, n) => format!("{} of {n}", f.current + 1),
+                };
+                ui.label(RichText::new(count).color(pal.dim));
+                if ui.add_enabled(f.hits.len() > 1, Button::new("Previous")).on_hover_text("Shift+Enter or Shift+F3").clicked() {
+                    acts.push(Act::FindStep(false));
+                }
+                if ui.add_enabled(f.hits.len() > 1, Button::new("Next")).on_hover_text("Enter or F3").clicked() {
+                    acts.push(Act::FindStep(true));
+                }
+                ui.checkbox(&mut f.case, "Match case");
+                let more = ui.selectable_label(f.replace, "Replace…").on_hover_text("Ctrl+H").accessible_name("Show replace");
+                if more.clicked() {
+                    f.replace = !f.replace;
+                }
+                if ui.button("Close").on_hover_text("Esc").clicked() {
+                    acts.push(Act::CloseFind);
+                }
+            });
+            if f.replace {
+                ui.horizontal(|ui| {
+                    let r = ui
+                        .add(TextEdit::singleline(&mut f.with).hint_text("Replace with").desired_width(240.0))
+                        .accessible_name("Replace with");
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        acts.push(Act::ReplaceOne);
+                        r.request_focus();
+                    }
+                    if ui.add_enabled(!f.hits.is_empty(), Button::new("Replace")).on_hover_text("Enter").clicked() {
+                        acts.push(Act::ReplaceOne);
+                    }
+                    if ui.add_enabled(!f.hits.is_empty(), Button::new("Replace all")).clicked() {
+                        acts.push(Act::ReplaceAll);
+                    }
+                });
+            }
+        });
+    }
+
+    fn status_bar(&self, ui: &mut egui::Ui, pal: &Palette) {
+        let t = &self.s.tabs[self.s.active];
+        let (line, col) = line_col(&t.text, t.cursor[0]);
+        let total = t.text.chars().count();
+        let selected = t.cursor[0].abs_diff(t.cursor[1]);
+        let small = |s: String| RichText::new(s).size(12.5).color(pal.dim);
+        egui::Panel::bottom("status").frame(Frame::new().fill(pal.strip).inner_margin(Margin::symmetric(14, 4))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(small(format!("Ln {line}, Col {col}")));
+                ui.separator();
+                ui.label(small(if selected > 0 {
+                    format!("{} of {} characters", group(selected), group(total))
+                } else {
+                    format!("{} characters", group(total))
+                }));
+                if let Some((n, _)) = &self.note {
+                    ui.separator();
+                    ui.label(RichText::new(n).size(12.5).color(pal.text));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(small("UTF-8".into()));
+                    ui.separator();
+                    ui.label(small(if t.crlf { "Windows (CRLF)" } else { "Unix (LF)" }.into()));
+                    ui.separator();
+                    ui.label(small(if self.s.wrap { "Word wrap" } else { "No wrap" }.into()));
+                    ui.separator();
+                    ui.label(small(format!("{:.0} %", self.s.font_size / DEFAULT_FONT_SIZE * 100.0)));
+                });
+            });
+        });
+    }
+
+    fn undo_bar(&self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        let Some(c) = &self.s.closed else { return };
+        egui::Panel::bottom("undo").frame(Frame::new().fill(pal.select).inner_margin(Margin::symmetric(14, 6))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("Tab closed: {}", short(&c.tab.title(), 40)));
+                if ui.button("Undo").on_hover_text("Ctrl+Shift+T").clicked() {
+                    acts.push(Act::Reopen);
+                }
+            });
+        });
+    }
+
+    fn editor(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let ctx = ui.ctx().clone();
+        let font = FontId::new(self.s.font_size, if self.s.mono { FontFamily::Monospace } else { FontFamily::Proportional });
+        let wrap = self.s.wrap;
+        let i = self.s.active;
+        let name = self.s.tabs[i].title();
+        let tab = &mut self.s.tabs[i];
+        let id = egui::Id::unique(("notes-editor", tab.id));
+        let restore = std::mem::take(&mut tab.restore_view);
+        let (hits, current, jump): (&[find::Match], usize, bool) = match &mut self.find {
+            Some(f) if f.key.as_ref().is_some_and(|k| k.0 == tab.id) => (&f.hits, f.current, std::mem::take(&mut f.jump)),
+            _ => (&[], 0, false),
+        };
+        let target = hits.get(current).filter(|_| jump).map(|m| m.chars.clone());
+        if restore || target.is_some() {
+            let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
+            let range = match &target {
+                Some(r) => CCursorRange::two(CCursor::new(r.start), CCursor::new(r.end)),
+                None => CCursorRange { primary: CCursor::new(tab.cursor[0]), secondary: CCursor::new(tab.cursor[1]), h_pos: None },
+            };
+            state.cursor.set_char_range(Some(range));
+            TextEdit::store_state(&ctx, id, state);
+        }
+        if std::mem::take(&mut self.focus_editor) {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        let mut changed = false;
+        let mut cursor = tab.cursor;
+        let mut scroll = tab.scroll;
+        egui::CentralPanel::default().frame(Frame::new().fill(pal.field)).show(ui, |ui| {
+            let size = ui.available_size();
+            let area = if wrap { ScrollArea::vertical() } else { ScrollArea::both() };
+            let mut area = area.id_salt(("notes-scroll", tab.id)).auto_shrink([false, false]);
+            if restore {
+                area = area.scroll_offset(vec2(tab.scroll[0], tab.scroll[1]));
+            }
+            let out = area.show(ui, |ui| {
+                let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, width: f32| {
+                    ui.fonts_mut(|f| {
+                        f.layout_job(layout(buf.as_str(), &font, pal, if wrap { width } else { f32::INFINITY }, hits, current))
+                    })
+                };
+                let edit = TextEdit::multiline(&mut tab.text)
+                    .id(id)
+                    .font(font.clone())
+                    // the frame's own margin: a frame given to a text box replaces its margin
+                    .frame(Frame::NONE.inner_margin(Margin::symmetric(16, 12)))
+                    .desired_width(f32::INFINITY)
+                    .min_size(size)
+                    .lock_focus(true)
+                    .cursor_at_end(false)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                if let Some(r) = &target {
+                    let at = edit.galley.pos_from_cursor(CCursor::new(r.start)).translate(edit.galley_pos.to_vec2());
+                    ui.scroll_to_rect(at, Some(Align::Center));
+                }
+                edit
+            });
+            let edit = out.inner;
+            let _ = edit.response.response.clone().accessible_name(format!("Text of {name}"));
+            changed = edit.response.changed();
+            if let Some(r) = edit.cursor_range {
+                cursor = [r.primary.index.0, r.secondary.index.0];
+            }
+            let offset = out.state.clamped_offset();
+            scroll = [offset.x, offset.y];
+        });
+        if changed {
+            self.s.edited(i);
+        }
+        self.s.view(i, cursor, scroll);
+    }
+
+    fn window_title(&mut self, ctx: &egui::Context) {
+        let t = &self.s.tabs[self.s.active];
+        let title = format!("{}{} - {APP_NAME}", if t.unsaved() { "• " } else { "" }, t.title());
+        if title != self.title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
+    /// The cache written half a second after the last change (at least every two seconds while changes keep coming); a wake-up
+    /// asked for only when something waits for its time: that write, the Undo bar's end, the message's end.
+    fn schedule(&mut self, ctx: &egui::Context, now: Instant) {
+        if self.s.rev() != self.seen_rev {
+            self.seen_rev = self.s.rev();
+            self.last_change = now;
+        }
+        if self.s.needs_write() {
+            let since = *self.pending_since.get_or_insert(now);
+            let due = (self.last_change + WRITE_AFTER).min(since + WRITE_AT_LEAST);
+            if now >= due {
+                self.saver.send(self.s.take_job());
+                self.pending_since = None;
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+        if let Some(c) = &self.s.closed {
+            ctx.request_repaint_after(c.until.saturating_duration_since(now));
+        }
+        if let Some((_, at)) = &self.note {
+            let left = (*at + NOTE_FOR).saturating_duration_since(now);
+            if left.is_zero() {
+                self.note = None;
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if !self.held.is_empty() {
+            ctx.request_repaint();
+        }
+        theme::apply_accessibility(&ctx);
+        chrome::resize_edges(&ctx);
+        // dark or light and the accent, as the desktop is set; read again only when its settings change
+        if theme::settings_changed(&ctx, "notes-look") {
+            (self.dark, self.accent) = (theme::system_dark(), theme::system_accent());
+            theme::apply(&ctx, self.dark, self.accent);
+        }
+        self.draw(ui);
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.split_input(&mut raw.events);
+    }
+
+    /// Closing the window never asks: the tabs are written as they are (a closed tab's Undo ends with the window).
+    fn on_exit(&mut self) {
+        self.s.finish_close();
+        if self.s.needs_write() {
+            self.saver.send(self.s.take_job());
+        }
+        self.saver.finish();
+    }
+}
+
+/// A key that may act on the window rather than on the text: one with Ctrl or Alt held, F3 or Esc.
+fn acts_on_window(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
+        if modifiers.command || modifiers.ctrl || modifiers.alt || matches!(key, Key::F3 | Key::Escape))
+}
+
+/// Where a frame's input is cut (`App::split_input`): before the first key that acts on the window, or, when the input starts
+/// with one, before the next.
+fn frame_cut(events: &[egui::Event]) -> Option<usize> {
+    let first = events.iter().position(acts_on_window)?;
+    if first > 0 {
+        return Some(first);
+    }
+    events.iter().skip(1).position(acts_on_window).map(|p| p + 1)
+}
+
+/// A tab in the strip: its title (the tab), a dot while its text is not saved to a file, and its close button.
+fn tab_button(ui: &mut egui::Ui, pal: &Palette, t: &session::Tab, active: bool, i: usize, acts: &mut Vec<Act>) {
+    let title = t.title();
+    let fill = if active { pal.bg } else { pal.strip };
+    let shape = Frame::new().fill(fill).corner_radius(CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 });
+    shape.inner_margin(Margin { left: 10, right: 4, top: 5, bottom: 5 }).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let text = RichText::new(short(&title, TAB_CHARS)).color(if active { pal.text } else { pal.dim });
+        let hover = t.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not saved to a file".into());
+        let name = if t.unsaved() { format!("{title}, not saved") } else { title.clone() };
+        let r = ui.add(Button::selectable(active, text).frame(false)).on_hover_text(hover).accessible_name(name);
+        if r.clicked() {
+            acts.push(Act::Activate(i));
+        }
+        if r.middle_clicked() {
+            acts.push(Act::Close(i));
+        }
+        if t.unsaved() {
+            let (dot, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.0, pal.accent);
+        }
+        let close = ui.add(Button::new(RichText::new("×").size(15.0).color(pal.dim)).frame(false));
+        if close.on_hover_text("Close tab (Ctrl+W)").accessible_name(format!("Close {title}")).clicked() {
+            acts.push(Act::Close(i));
+        }
+    });
+}
+
+fn item(ui: &mut egui::Ui, acts: &mut Vec<Act>, text: &str, keys: &str, a: Act) {
+    if ui.add(Button::new(text).shortcut_text(keys)).clicked() {
+        acts.push(a);
+        ui.close();
+    }
+}
+
+/// The page's text laid out in the font, wrapped at `width` (infinite: not wrapped), Find's matches marked and the current one
+/// in the accent. A match the text no longer has (it changed this frame) is left out.
+fn layout(text: &str, font: &FontId, pal: &Palette, width: f32, hits: &[find::Match], current: usize) -> LayoutJob {
+    let plain = TextFormat::simple(font.clone(), pal.text);
+    let mut job = LayoutJob { text: text.to_owned(), keep_trailing_whitespace: true, ..Default::default() };
+    job.wrap.max_width = width;
+    let section = |r: std::ops::Range<usize>, format| LayoutSection {
+        leading_space: 0.0,
+        wrap_indent: 0.0,
+        byte_range: ByteIndex(r.start)..ByteIndex(r.end),
+        format,
+    };
+    let mut at = 0;
+    for (n, m) in hits.iter().enumerate() {
+        let r = m.bytes.clone();
+        if r.start < at || r.end > text.len() || !text.is_char_boundary(r.start) || !text.is_char_boundary(r.end) {
+            continue;
+        }
+        if r.start > at {
+            job.sections.push(section(at..r.start, plain.clone()));
+        }
+        let format = if n == current {
+            TextFormat { background: pal.accent, color: pal.on_accent(), ..plain.clone() }
+        } else {
+            TextFormat { background: pal.amber.gamma_multiply(0.45), ..plain.clone() }
+        };
+        job.sections.push(section(r.clone(), format));
+        at = r.end;
+    }
+    if at < text.len() || job.sections.is_empty() {
+        job.sections.push(section(at..text.len(), plain));
+    }
+    job
+}
+
+/// The line and column (from 1) of character `at`.
+fn line_col(text: &str, at: usize) -> (usize, usize) {
+    text.chars().take(at).fold((1, 1), |(l, c), ch| if ch == '\n' { (l + 1, 1) } else { (l, c + 1) })
+}
+
+/// 12345 as "12,345".
+fn group(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn short(s: &str, n: usize) -> String {
+    if s.chars().nth(n).is_none() {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(n - 1).collect();
+    t.push('…');
+    t
+}
+
+fn main() -> ExitCode {
+    let files: Vec<PathBuf> = std::env::args_os().skip(1).filter_map(|a| std::path::absolute(a).ok()).collect();
+    let store = Store::new(Store::default_dir());
+    let first = match store.prepare().and_then(|()| instance::start(store.dir(), &instance::socket_path(store.dir()), &files)) {
+        Ok(instance::Start::Handed) => return ExitCode::SUCCESS,
+        Ok(instance::Start::First(f)) => Some(f),
+        Err(e) => {
+            eprintln!("yggdrasil-notes: {}: {e}", store.dir().display());
+            None
+        }
+    };
+    let s = Session::restore(store.load());
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([920.0, 640.0])
+            .with_min_inner_size([420.0, 300.0])
+            .with_title(APP_NAME)
+            .with_app_id(APP_ID)
+            // draws its own title bar like Minos and Settings (yggdrasil-ui chrome)
+            .with_decorations(false),
+        ..Default::default()
+    };
+    let run = eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(move |cc| {
+            yggdrasil_ui::fonts::install(&cc.egui_ctx);
+            let mut app = App::new(&cc.egui_ctx, store, s, first);
+            for f in &files {
+                app.open(f);
+            }
+            Ok(Box::new(app))
+        }),
+    );
+    match run {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("yggdrasil-notes: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cache::tests::Scratch;
+    use egui::accesskit::{Action, NodeId};
+    use std::collections::HashSet;
+
+    /// Notes with three tabs, the find bar with its replace row, a file's notice and the Undo bar showing: every control there is.
+    fn busy(d: &Scratch, ctx: &egui::Context) -> App {
+        let store = d.store();
+        let file = d.0.join("todo.txt");
+        std::fs::write(&file, "milk\nflour\nlemons\n").unwrap();
+        let mut s = Session::restore(store.load());
+        s.open(&file).unwrap();
+        s.tabs[0].notice = Some(Notice::Changed);
+        for text in ["Call the garage", "Shopping", "closed one"] {
+            s.new_tab();
+            s.set_text(s.active, text.into());
+        }
+        s.close(s.active, Instant::now());
+        s.activate(0);
+        // the look the window has (theme::apply), as it is set at its first frame
+        theme::apply(ctx, true, None);
+        let mut app = App::new(ctx, store, s, None);
+        app.act(ctx, Act::Replace, Instant::now());
+        app.find.as_mut().unwrap().query = "l".into();
+        app
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+        // no renderer here to take the font atlas
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn keys_typed_faster_than_a_frame_act_in_the_order_they_came() {
+        let d = Scratch::new("fast-keys");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), None);
+        frame(&ctx, &mut app, vec![]);
+        let text = |t: &str| egui::Event::Text(t.into());
+        // all of it in one frame's input, as when the keys come faster than the frames
+        let mut events = vec![
+            text("one"),
+            key(Key::T, Modifiers::COMMAND),
+            text("two"),
+            key(Key::T, Modifiers::COMMAND),
+            text("three"),
+            key(Key::PageUp, Modifiers::CTRL),
+            text("!"),
+        ];
+        let mut frames = 0;
+        loop {
+            app.split_input(&mut events);
+            frame(&ctx, &mut app, std::mem::take(&mut events));
+            frames += 1;
+            if app.held.is_empty() {
+                break;
+            }
+        }
+        let texts: Vec<&str> = app.s.tabs.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["one", "two!", "three"]);
+        assert_eq!(frames, 4);
+        assert_eq!(frame_cut(&[text("a"), text("b")]), None);
+    }
+
+    /// The controls a person can act on (focus or click; not a disabled one), by AccessKit id, with their names.
+    fn controls(out: &egui::FullOutput) -> Vec<(NodeId, Option<String>)> {
+        let update = out.platform_output.accesskit_update.as_ref().expect("AccessKit is on");
+        update
+            .nodes
+            .iter()
+            .filter(|(_, n)| (n.supports_action(Action::Focus) || n.supports_action(Action::Click)) && !n.is_disabled())
+            .map(|(id, n)| {
+                (*id, n.label().map(str::to_string).filter(|l| !l.trim().is_empty()).or((!n.labelled_by().is_empty()).then(String::new)))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_control_has_a_name_for_screen_readers() {
+        let d = Scratch::new("a11y-names");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = busy(&d, &ctx);
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let all = controls(&out);
+        let unnamed: Vec<_> = all.iter().filter(|(_, l)| l.is_none()).collect();
+        assert!(unnamed.is_empty(), "controls without a name: {unnamed:?}");
+        let names: HashSet<String> = all.into_iter().filter_map(|(_, l)| l).collect();
+        for want in [
+            "New tab",
+            "Close todo.txt",
+            "Call the garage, not saved",
+            "File",
+            "Keep mine",
+            "Reload",
+            "Find",
+            "Previous",
+            "Next",
+            "Match case",
+            "Show replace",
+            "Replace with",
+            "Replace",
+            "Replace all",
+            "Undo",
+            "Minimize",
+        ] {
+            assert!(names.contains(want), "{want} missing from {names:?}");
+        }
+        assert!(names.iter().any(|n| n.starts_with("Text of ")), "the editor is named: {names:?}");
+    }
+
+    #[test]
+    fn every_control_is_reached_with_the_keyboard() {
+        let d = Scratch::new("a11y-keys");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = busy(&d, &ctx);
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let all: HashSet<NodeId> = controls(&out).into_iter().map(|(id, _)| id).collect();
+        let editor = egui::Id::unique(("notes-editor", app.s.tabs[app.s.active].id)).accesskit_id();
+        // Tab, and Shift+Tab, from nothing focused, until the editor (which keeps Tab for itself; Esc leaves it)
+        let mut reached = HashSet::new();
+        for shift in [false, true] {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            for _ in 0..80 {
+                frame(&ctx, &mut app, vec![key(Key::Tab, if shift { Modifiers::SHIFT } else { Modifiers::NONE })]);
+                let Some(id) = ctx.memory(|m| m.focused()) else { continue };
+                reached.insert(id.accesskit_id());
+                if id.accesskit_id() == editor {
+                    break;
+                }
+            }
+        }
+        assert!(reached.contains(&editor) && all.len() > 25, "{} controls", all.len());
+        let missed: Vec<_> = all.difference(&reached).collect();
+        assert!(missed.is_empty(), "{} of {} controls not reached with Tab: {missed:?}", missed.len(), all.len());
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(line_col("ab\ncd\n", 4), (2, 2));
+        assert_eq!(line_col("", 0), (1, 1));
+        assert_eq!(group(1234567), "1,234,567");
+        assert_eq!(group(999), "999");
+        assert_eq!(short("abcdef", 4), "abc…");
+        assert_eq!(short("abcd", 4), "abcd");
+    }
+}
