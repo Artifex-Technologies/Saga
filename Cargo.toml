@@ -2,7 +2,7 @@
 name = "yggdrasil-notes"
 version = "0.1.0"
 edition = "2021"
-description = "Notes: tabs of plain text, every tab kept on disk as you type"
+description = "Notes: tabs of plain text and Markdown, every tab kept on disk as you type"
 license = "MPL-2.0"
 
 [[bin]]
@@ -17,5 +17,10 @@ eframe = { version = "0.38.0", default-features = false, features = ["accesskit"
 # the index of the tabs kept on disk (cache.rs)
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-# the desktop's file chooser (the FileChooser portal), asked as Saga MD and the Event Viewer ask it (files.rs)
+# the desktop's file chooser (the FileChooser portal), asked as the Event Viewer asks it (files.rs)
 zbus = "5"
+# the formatted view of Markdown tabs (md.rs, page.rs): pictures from the file's folder, and the Markdown parser
+egui_extras = { version = "0.38.0", features = ["file", "image", "svg"] }
+# never called directly: egui_extras' "image" loader decodes only the formats switched on here (the pictures in a document)
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }

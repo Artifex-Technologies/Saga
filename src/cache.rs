@@ -51,6 +51,8 @@ pub struct Entry {
     /// The file's lines end in CR LF, and it starts with a byte order mark: both are kept when it is saved.
     pub crlf: bool,
     pub bom: bool,
+    /// A Markdown tab shown formatted (true) or as its source (false); none: by the file's name (`page::is_markdown`).
+    pub formatted: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -273,6 +275,7 @@ pub mod tests {
                     stamp: Some(Stamp { secs: 1_796_000_000, nanos: 5, len: 42 }),
                     crlf: true,
                     bom: false,
+                    formatted: Some(false),
                 },
                 Entry { id: 7, title: "Shopping".into(), cursor: [2, 2], ..Entry::default() },
             ],

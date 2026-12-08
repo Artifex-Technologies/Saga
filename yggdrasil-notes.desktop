@@ -2,11 +2,11 @@
 Type=Application
 Name=Notes
 GenericName=Text Editor
-Comment=Plain text in tabs, kept as you type
+Comment=Plain text and Markdown in tabs, kept as you type
 Exec=yggdrasil-notes %F
 Icon=accessories-text-editor
 Terminal=false
 Categories=Utility;TextEditor;
-MimeType=text/plain;
-Keywords=notepad;text;editor;plain;paste;
+MimeType=text/plain;text/markdown;text/x-markdown;
+Keywords=notepad;text;editor;plain;paste;markdown;md;readme;
 StartupWMClass=yggdrasil-notes

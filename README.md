@@ -1,7 +1,8 @@
 # Notes (`yggdrasil-notes`)
 
 Yggdrasil's notepad, laid out like Windows 11's Notepad: plain text in tabs, and every tab kept on disk as I type, saved to a
-file or not, named or untitled. Closing the window never asks to save, and the tabs come back after closing it, a restart,
+file or not, named or untitled. It is also the desktop's Markdown reader: a Markdown file opens formatted, and Ctrl+E shows
+its source. Closing the window never asks to save, and the tabs come back after closing it, a restart,
 logging off and on, an update or a crash, each with its cursor, selection and scroll. Light or dark like the rest of the
 desktop, in the system font.
 
@@ -18,7 +19,7 @@ desktop, in the system font.
   brings that window up). Only that window's tabs are kept, as in Notepad.
 - **Files.** Ctrl+S saves a file's tab to its file; for an untitled tab it asks where, with the first line as the name. Ctrl+Shift+S
   is Save as, Ctrl+O opens files (several at once). Both use the desktop's open and save dialog (Minos in Yggdrasil), asked
-  through the FileChooser portal as Saga MD and the Event Viewer ask it. A file keeps its Windows line ends (CR LF) and its byte
+  through the FileChooser portal as the Event Viewer asks it; a file dropped on the window opens too. A file keeps its Windows line ends (CR LF) and its byte
   order mark if it had them. Saving writes a copy beside the file and puts it in place, so a crash never leaves half a file (in a
   folder I may not write to, only the file itself is written).
 - **Edits not saved to a file are kept too.** If the file was changed by another program in the meantime, a bar says so and asks:
@@ -27,12 +28,36 @@ desktop, in the system font.
 - **Paste is plain text, always** (below), so Notes doubles as a way to clean text between apps.
 - **Find and replace.** Ctrl+F finds, Ctrl+H replaces; Enter or F3 for the next match, Shift+F3 for the one before, Match case,
   Replace and Replace all. Every match is marked, the current one in the accent colour.
+- **Markdown.** Below.
 - **View.** Word wrap (Alt+Z), a monospace font, the text size (Ctrl+plus, Ctrl+minus, Ctrl+0, or Ctrl+wheel). The bar at the
   bottom shows the line and column, the characters (and how many are selected), the zoom, wrap, the line ends and the encoding.
 
 ![Undo after closing a tab with unsaved text](../../assets/screenshots/notes-undo.png)
 
 All the keys: [docs/keys/notes.md](../../docs/keys/notes.md).
+
+## Markdown
+
+A Markdown file (`.md`, `.markdown` and the like, or a `README` without an ending) opens **formatted**: headings, bold and
+italic in the system font (with its real bold and italic faces), lists and task lists, tables, quotes and GitHub's alerts
+(`> [!NOTE]`), code blocks with a Copy button, footnotes, and pictures from the file's own folder. Every other file (`.txt`,
+logs) opens as plain text. **Ctrl+E**, or the Formatted / Source switch at the right of the menu bar, shows a tab's **source**
+(the text, to edit as any tab) and back; the choice is kept per tab with the rest of the tabs. There is never a second pane: one
+view at a time.
+
+- Links to web pages open in the browser; links to other Markdown and text files open in a tab of their own (or bring their tab
+  to the front), and Alt+Left, or Back, returns to the tab the link was in; `#anchors` scroll to their heading; links to
+  anything else open in its own program.
+- Nothing is fetched from the web: a picture on the web shows as a link. HTML in a file is never run (its text, headings and
+  `<img>` pictures show; scripts and styles are skipped).
+- Code blocks are coloured for shell, Rust, Python, C and its kin, JavaScript and TypeScript, Lua, Go, TOML, INI, YAML and
+  JSON (keywords, strings, numbers, comments; a scanner of its own, no grammar files); other languages show plain.
+- The page is made again from the text only when the text changes; Ctrl+plus and Ctrl+minus size it with the rest.
+- Find works on the page too: it marks and counts the matches the page shows (a link's address or the Markdown marks are not
+  on the page, so they are not counted). Replace works in the source: on a formatted page Replace and Replace all switch the
+  tab to its source first (Replace all then replaces there at once).
+- When another program changes the file, the tab follows it when Notes comes back to the front, or at F5 (with edits of
+  its own here, it asks first: Keep mine or Reload).
 
     yggdrasil-notes [FILE...]
 
@@ -85,6 +110,10 @@ another start knocks.
 - `files`: line ends and a byte order mark come back on save; folders, binary and non-UTF-8 files are not opened; an untitled
   tab is offered under its title.
 - `find`: matches with and without case, replace all, the next match from the cursor.
+- `md`, `highlight`, `page`: the Markdown tree (headings and their anchors, lists, tables, alerts, HTML kept inert), the code
+  colours per language, where links go (anchors, web, other files, file:// addresses) and which files are Markdown.
+- The Markdown view: a `.md` file opens formatted and a `.txt` as text, the choice kept with the tabs; Find counts the page's
+  matches; a link to another Markdown file opens it in a tab, Alt+Left comes back, and Ctrl+E shows the source.
 - `instance`: a second start hands its files to the first (the socket 0600), with no files it only brings the window up, and once
   the first is gone the next start is the first; only absolute paths are taken.
 - The window: every control has a name for screen readers, Tab and Shift+Tab reach every control, and keys that come faster than
@@ -99,6 +128,8 @@ pasted nothing.
 
 ## Known limitations
 
+- Find on a formatted page looks inside each run of text, so a match across a change of style (half of it bold) is not found
+  there; the source finds it.
 - Files over 8 MB, files that are not UTF-8 text and files with NUL bytes are not opened; the status bar says why.
 - A copy offered only as HTML (no plain text with it) pastes nothing. Browsers and office programs always offer both.
 - When another start hands a file over, the window asks the desktop to come to the front; the desktop may only mark it instead.

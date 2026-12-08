@@ -1,7 +1,8 @@
 //! Notes, Yggdrasil's notepad, after Windows 11's Notepad: tabs of plain text, every one kept on disk as you type, saved to a
 //! file or not, named or untitled (cache.rs). Closing the window never asks to save: the tabs come back after closing, a
 //! restart, logging off and on, an update or a crash. Paste is always plain text (clean.rs). There is one window: starting
-//! Notes again, or opening a file with it, brings that window to the front with the file in a tab (instance.rs).
+//! Notes again, or opening a file with it, brings that window to the front with the file in a tab (instance.rs). Markdown
+//! files open formatted (page.rs, md.rs); Ctrl+E switches a tab between that page and its text.
 //!
 //! Light: nothing runs while nothing changes. The window is drawn on input only; the cache is written by a thread of its own
 //! half a second after the last change (and at least every two seconds while changes keep coming); besides that only the Undo
@@ -11,7 +12,10 @@ mod cache;
 mod clean;
 mod files;
 mod find;
+mod highlight;
 mod instance;
+mod md;
+mod page;
 mod session;
 
 use cache::Store;
@@ -62,6 +66,12 @@ enum Act {
     Mono,
     KeepMine,
     Reload,
+    /// The tab formatted or as its text (Ctrl+E).
+    ToggleView,
+    /// Back to the tab a link was followed from (Alt+Left).
+    Back,
+    /// The tab's file read again if another program changed it (F5).
+    Reread,
 }
 
 /// Find (Ctrl+F) and replace (Ctrl+H), in the tab in front.
@@ -76,6 +86,8 @@ struct FindBar {
     key: Option<(u64, u64, String, bool)>,
     /// Where the next search starts (after a replacement), instead of the cursor.
     from: Option<usize>,
+    /// How many matches the formatted page drew last frame (a Markdown tab shown formatted counts these, not the text's).
+    page_hits: usize,
     focus: bool,
     jump: bool,
 }
@@ -152,6 +164,14 @@ struct App {
     pending_since: Option<Instant>,
     /// Input held for the next frame (`split_input`).
     held: Vec<egui::Event>,
+    /// The formatted page of a tab: its id, the text's generation it was made from, and its blocks.
+    page: Option<(u64, u64, Vec<md::Block>)>,
+    /// The heading a link asked for, and until when the page keeps scrolling to it (pictures load a moment after the page and
+    /// push it down).
+    anchor: Option<String>,
+    anchor_until: Option<Instant>,
+    /// The tabs links were followed from, the last one last (Alt+Left goes back to it).
+    back: Vec<u64>,
 }
 
 impl App {
@@ -184,6 +204,10 @@ impl App {
             last_change: Instant::now(),
             pending_since: None,
             held: Vec::new(),
+            page: None,
+            anchor: None,
+            anchor_until: None,
+            back: Vec::new(),
         }
     }
 
@@ -281,6 +305,7 @@ impl App {
         let (cmd, cs, ctrl) = (Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT, Modifiers::CTRL);
         let active = self.s.active;
         let find_open = self.find.is_some();
+        let can_go_back = !self.back.is_empty();
         let mut acts: Vec<Act> = ctx.input_mut(|i| {
             // the ones with Shift first: Ctrl+S would also take Ctrl+Shift+S
             [
@@ -302,6 +327,9 @@ impl App {
                 (i.consume_key(cmd, Key::Minus), Act::ZoomBy(1.0 / 1.1)),
                 (i.consume_key(cmd, Key::Num0), Act::ZoomReset),
                 (i.consume_key(Modifiers::ALT, Key::Z), Act::Wrap),
+                (i.consume_key(cmd, Key::E), Act::ToggleView),
+                (can_go_back && i.consume_key(Modifiers::ALT, Key::ArrowLeft), Act::Back),
+                (i.consume_key(Modifiers::NONE, Key::F5), Act::Reread),
                 (find_open && i.consume_key(Modifiers::NONE, Key::Escape), Act::CloseFind),
             ]
             .into_iter()
@@ -356,14 +384,22 @@ impl App {
                 self.focus_editor = true;
             }
             Act::FindStep(forward) => match &mut self.find {
-                Some(f) if !f.hits.is_empty() => {
-                    let n = f.hits.len();
+                Some(f) if find_count(f, self.s.tabs[i].formatted) > 0 => {
+                    let n = find_count(f, self.s.tabs[i].formatted);
                     f.current = if forward { (f.current + 1) % n } else { (f.current + n - 1) % n };
                     f.jump = true;
                 }
                 Some(_) => {}
                 None => self.open_find(false),
             },
+            Act::ReplaceOne | Act::ReplaceAll if self.s.tabs[i].formatted => {
+                // replacing works in the text: the tab shows it, and Replace all goes ahead there
+                self.act(ctx, Act::ToggleView, now);
+                self.say("Replace works in the text: Ctrl+E shows the page again");
+                if a == Act::ReplaceAll {
+                    self.replace_all();
+                }
+            }
             Act::ReplaceOne => self.replace_one(),
             Act::ReplaceAll => self.replace_all(),
             Act::ZoomBy(f) => self.s.set_font_size(self.s.font_size * f),
@@ -376,6 +412,43 @@ impl App {
                     self.say(e);
                 }
             }
+            Act::ToggleView => {
+                self.s.toggle_formatted(i);
+                self.focus_editor = !self.s.tabs[i].formatted;
+                if let Some(f) = &mut self.find {
+                    // the matches are counted again in the view now shown
+                    (f.key, f.current, f.page_hits, f.jump) = (None, 0, 0, true);
+                }
+            }
+            Act::Back => {
+                while let Some(id) = self.back.pop() {
+                    if let Some(t) = self.s.tabs.iter().position(|t| t.id == id) {
+                        self.s.activate(t);
+                        break;
+                    }
+                }
+            }
+            Act::Reread => self.s.check_files(),
+        }
+    }
+
+    /// A link on the formatted page: a heading on it, a web page (the browser), another Markdown or text file (a tab of its
+    /// own; Alt+Left comes back), or another file (its own program).
+    fn follow(&mut self, url: &str) {
+        let t = &self.s.tabs[self.s.active];
+        let (from, dir) = (t.id, t.path.as_deref().and_then(Path::parent).map(Path::to_path_buf));
+        match page::resolve(dir.as_deref(), url) {
+            page::Target::Anchor(a) => (self.anchor, self.anchor_until) = (Some(a), None),
+            page::Target::Web(u) => page::open_external(&u),
+            page::Target::File(p, frag) if p.is_file() && page::readable_here(&p) => {
+                self.open(&p);
+                if self.s.tabs[self.s.active].id != from {
+                    self.back.push(from);
+                }
+                (self.anchor, self.anchor_until) = (frag, None);
+            }
+            page::Target::File(p, _) => page::open_external(&p.to_string_lossy()),
+            page::Target::Missing(p) => self.say(format!("Not found: {p}")),
         }
     }
 
@@ -393,6 +466,7 @@ impl App {
             current: 0,
             key: None,
             from: None,
+            page_hits: 0,
             focus: true,
             jump: true,
         });
@@ -436,6 +510,12 @@ impl App {
             self.act(&ctx, a, now);
         }
         self.intake(&ctx);
+        // files dropped on the window open in tabs
+        let dropped: Vec<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for p in dropped {
+            self.open(&p);
+        }
         if let Some(e) = self.saver.failed() {
             self.s.rewrite_all();
             self.say(format!("The tabs could not be kept on disk: {e}"));
@@ -498,6 +578,11 @@ impl App {
 
     fn menu_bar(&self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
         let (active, wrap, mono, closed) = (self.s.active, self.s.wrap, self.s.mono, self.s.closed.is_some());
+        let t = &self.s.tabs[active];
+        let formatted = t.formatted;
+        // the switch shows on Markdown tabs (and on any tab shown formatted), as plain text has no other look
+        let switch = formatted || t.path.as_deref().is_some_and(page::is_markdown);
+        let back = !self.back.is_empty();
         egui::Panel::top("menus").frame(Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(6, 3))).show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
@@ -529,6 +614,33 @@ impl App {
                     }
                     if ui.checkbox(&mut m, "Monospace font").clicked() {
                         acts.push(Act::Mono);
+                    }
+                    let mut f = formatted;
+                    if ui.checkbox(&mut f, "Formatted Markdown (Ctrl+E)").clicked() {
+                        acts.push(Act::ToggleView);
+                    }
+                    if back {
+                        ui.separator();
+                        item(ui, acts, "Back", "Alt+Left", Act::Back);
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if switch {
+                        Frame::new().fill(pal.field).corner_radius(7).inner_margin(Margin::same(2)).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            // right to left: Source first
+                            let src = ui.add(Button::selectable(!formatted, "Source"));
+                            if src.on_hover_text("The text itself, to read and edit (Ctrl+E switches)").clicked() && formatted {
+                                acts.push(Act::ToggleView);
+                            }
+                            let page = ui.add(Button::selectable(formatted, "Formatted"));
+                            if page.on_hover_text("The page as it is meant to look (Ctrl+E switches)").clicked() && !formatted {
+                                acts.push(Act::ToggleView);
+                            }
+                        });
+                    }
+                    if back && ui.button("‹ Back").on_hover_text("The tab before the link (Alt+Left)").accessible_name("Back").clicked() {
+                        acts.push(Act::Back);
                     }
                 });
             });
@@ -567,6 +679,7 @@ impl App {
     fn find_bar(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
         let Some(f) = &mut self.find else { return };
         let t = &self.s.tabs[self.s.active];
+        let count = find_count(f, t.formatted);
         let key = (t.id, t.generation, f.query.clone(), f.case);
         if f.key.as_ref() != Some(&key) {
             f.hits = find::find_all(&t.text, &f.query, f.case);
@@ -584,16 +697,16 @@ impl App {
                     acts.push(Act::FindStep(!ui.input(|i| i.modifiers.shift)));
                     f.focus = true;
                 }
-                let count = match (f.query.is_empty(), f.hits.len()) {
+                let said = match (f.query.is_empty(), count) {
                     (true, _) => String::new(),
                     (false, 0) => "No matches".into(),
                     (false, n) => format!("{} of {n}", f.current + 1),
                 };
-                ui.label(RichText::new(count).color(pal.dim));
-                if ui.add_enabled(f.hits.len() > 1, Button::new("Previous")).on_hover_text("Shift+Enter or Shift+F3").clicked() {
+                ui.label(RichText::new(said).color(pal.dim));
+                if ui.add_enabled(count > 1, Button::new("Previous")).on_hover_text("Shift+Enter or Shift+F3").clicked() {
                     acts.push(Act::FindStep(false));
                 }
-                if ui.add_enabled(f.hits.len() > 1, Button::new("Next")).on_hover_text("Enter or F3").clicked() {
+                if ui.add_enabled(count > 1, Button::new("Next")).on_hover_text("Enter or F3").clicked() {
                     acts.push(Act::FindStep(true));
                 }
                 ui.checkbox(&mut f.case, "Match case");
@@ -674,6 +787,11 @@ impl App {
         let font = FontId::new(self.s.font_size, if self.s.mono { FontFamily::Monospace } else { FontFamily::Proportional });
         let wrap = self.s.wrap;
         let i = self.s.active;
+        if self.s.tabs[i].formatted {
+            self.focus_editor = false;
+            self.page_view(ui, pal);
+            return;
+        }
         let name = self.s.tabs[i].title();
         let tab = &mut self.s.tabs[i];
         let id = egui::Id::unique(("notes-editor", tab.id));
@@ -741,6 +859,62 @@ impl App {
             self.s.edited(i);
         }
         self.s.view(i, cursor, scroll);
+    }
+
+    /// The formatted page of the tab in front (page.rs), made again from its text when the text changed. Its links are followed,
+    /// and Find's matches on it counted.
+    fn page_view(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let ctx = ui.ctx().clone();
+        let t = &self.s.tabs[self.s.active];
+        let (id, generation) = (t.id, t.generation);
+        if !matches!(&self.page, Some((pid, g, _)) if (*pid, *g) == (id, generation)) {
+            self.page = Some((id, generation, md::parse(&t.text)));
+        }
+        let blocks = self.page.as_ref().map(|p| p.2.as_slice()).unwrap_or_default();
+        let (query, case, current, jump) = match &mut self.find {
+            Some(f) => (f.query.clone(), f.case, f.current, std::mem::take(&mut f.jump)),
+            None => (String::new(), false, 0, false),
+        };
+        let look = page::Look {
+            pal,
+            zoom: self.s.font_size / DEFAULT_FONT_SIZE,
+            dir: t.path.as_deref().and_then(Path::parent),
+            find: &query,
+            case,
+            current,
+            jump,
+        };
+        let anchor = &mut self.anchor;
+        let out = egui::CentralPanel::default()
+            .frame(Frame::new().fill(pal.bg))
+            .show(ui, |ui| page::show(ui, id, blocks, &look, anchor, false))
+            .inner;
+        if self.anchor.is_some() {
+            let now = Instant::now();
+            let until = *self.anchor_until.get_or_insert(now + Duration::from_millis(1500));
+            if now >= until || ctx.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO || i.pointer.any_pressed()) {
+                (self.anchor, self.anchor_until) = (None, None);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        if let Some(f) = &mut self.find {
+            if f.page_hits != out.hits.len() {
+                // the bar above was drawn with last frame's count
+                f.page_hits = out.hits.len();
+                ctx.request_repaint();
+            }
+            if f.page_hits > 0 && f.current >= f.page_hits {
+                f.current = 0;
+            }
+        }
+        if out.copied {
+            self.say("Copied");
+        }
+        if let Some(url) = out.clicked {
+            self.follow(&url);
+            ctx.request_repaint();
+        }
     }
 
     fn window_title(&mut self, ctx: &egui::Context) {
@@ -813,10 +987,10 @@ impl eframe::App for App {
     }
 }
 
-/// A key that may act on the window rather than on the text: one with Ctrl or Alt held, F3 or Esc.
+/// A key that may act on the window rather than on the text: one with Ctrl or Alt held, F3, F5 or Esc.
 fn acts_on_window(e: &egui::Event) -> bool {
     matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
-        if modifiers.command || modifiers.ctrl || modifiers.alt || matches!(key, Key::F3 | Key::Escape))
+        if modifiers.command || modifiers.ctrl || modifiers.alt || matches!(key, Key::F3 | Key::F5 | Key::Escape))
 }
 
 /// Where a frame's input is cut (`App::split_input`): before the first key that acts on the window, or, when the input starts
@@ -827,6 +1001,15 @@ fn frame_cut(events: &[egui::Event]) -> Option<usize> {
         return Some(first);
     }
     events.iter().skip(1).position(acts_on_window).map(|p| p + 1)
+}
+
+/// How many matches Find has: on the formatted page those it drew, in the text those in the text.
+fn find_count(f: &FindBar, formatted: bool) -> usize {
+    if formatted {
+        f.page_hits
+    } else {
+        f.hits.len()
+    }
 }
 
 /// A tab in the strip: its title (the tab), a dot while its text is not saved to a file, and its close button.
@@ -950,7 +1133,8 @@ fn main() -> ExitCode {
             .with_title(APP_NAME)
             .with_app_id(APP_ID)
             // draws its own title bar like Minos and Settings (yggdrasil-ui chrome)
-            .with_decorations(false),
+            .with_decorations(false)
+            .with_drag_and_drop(true),
         ..Default::default()
     };
     let run = eframe::run_native(
@@ -958,6 +1142,9 @@ fn main() -> ExitCode {
         options,
         Box::new(move |cc| {
             yggdrasil_ui::fonts::install(&cc.egui_ctx);
+            // the formatted page: pictures from the file's folder, and its own fonts with real bold and italic
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            yggdrasil_ui::fonts::set_extra(&cc.egui_ctx, page::doc_fonts);
             let mut app = App::new(&cc.egui_ctx, store, s, first);
             for f in &files {
                 app.open(f);
@@ -1130,6 +1317,43 @@ mod tests {
         assert!(reached.contains(&editor) && all.len() > 25, "{} controls", all.len());
         let missed: Vec<_> = all.difference(&reached).collect();
         assert!(missed.is_empty(), "{} of {} controls not reached with Tab: {missed:?}", missed.len(), all.len());
+    }
+
+    /// A Markdown file opens as its page: Find counts the matches the page drew (not the ones in the markup), its controls have
+    /// names, a link to another Markdown file opens it in a tab, Alt+Left comes back, and Ctrl+E shows the text.
+    #[test]
+    fn markdown_opens_formatted_and_its_links_open_tabs() {
+        let d = Scratch::new("markdown");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let (a, b) = (d.0.join("a.md"), d.0.join("b.md"));
+        std::fs::write(&a, "# Plan\n\nSee [the **other** page](b.md#part) and `plan`.\n\n```sh\necho plan\n```\n").unwrap();
+        std::fs::write(&b, "# Part\n\ntext\n").unwrap();
+        let mut s = Session::restore(d.store().load());
+        s.open(&a).unwrap();
+        theme::apply(&ctx, true, None);
+        let mut app = App::new(&ctx, d.store(), s, None);
+        assert!(app.s.tabs[0].formatted);
+        app.act(&ctx, Act::Find, Instant::now());
+        app.find.as_mut().unwrap().query = "plan".into();
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        // the heading, the inline code and the code block: three on the page (the text has the same three)
+        assert_eq!(app.find.as_ref().unwrap().page_hits, 3);
+        let names: HashSet<String> = controls(&out).into_iter().filter_map(|(_, l)| l).collect();
+        for want in ["Formatted", "Source", "Copy"] {
+            assert!(names.contains(want), "{want} missing from {names:?}");
+        }
+        app.follow("b.md#Part");
+        assert_eq!(app.s.tabs.len(), 2);
+        assert_eq!(app.s.tabs[app.s.active].path.as_deref(), Some(b.as_path()));
+        assert_eq!(app.anchor.as_deref(), Some("part"));
+        frame(&ctx, &mut app, vec![key(Key::ArrowLeft, Modifiers::ALT)]);
+        assert_eq!(app.s.active, 0, "Alt+Left goes back to the tab the link was in");
+        frame(&ctx, &mut app, vec![key(Key::E, Modifiers::COMMAND)]);
+        assert!(!app.s.tabs[0].formatted, "Ctrl+E shows the text");
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.find.as_ref().unwrap().hits.len(), 3);
     }
 
     #[test]

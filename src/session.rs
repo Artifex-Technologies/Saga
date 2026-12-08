@@ -3,6 +3,7 @@
 
 use crate::cache::{Entry, Index, Job, Loaded, Stamp};
 use crate::files;
+use crate::page;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,8 @@ pub struct Tab {
     pub generation: u64,
     /// The cursor and scroll are still to be given to the editor (after a restore or an Undo).
     pub restore_view: bool,
+    /// Shown formatted (Markdown) rather than as its text; Ctrl+E switches.
+    pub formatted: bool,
     /// The text changed since it was last given to the cache.
     unwritten: bool,
 }
@@ -120,8 +123,10 @@ impl Session {
                     _ => continue,
                 },
             };
+            let formatted = e.formatted.unwrap_or_else(|| e.path.as_deref().is_some_and(page::is_markdown));
             s.tabs.push(Tab {
                 id: e.id,
+                formatted,
                 text,
                 path: e.path,
                 dirty: e.dirty,
@@ -177,7 +182,7 @@ impl Session {
             self.activate(i);
             return Ok(());
         }
-        let mut tab = Tab { path: Some(path.to_path_buf()), unwritten: true, ..Tab::default() };
+        let mut tab = Tab { path: Some(path.to_path_buf()), unwritten: true, formatted: page::is_markdown(path), ..Tab::default() };
         if path.exists() {
             let r = files::read(path)?;
             (tab.text, tab.crlf, tab.bom, tab.stamp) = (r.text, r.crlf, r.bom, r.stamp);
@@ -307,6 +312,14 @@ impl Session {
         self.touch();
     }
 
+    /// Tab `i` formatted or as its text (Ctrl+E). Back in the text, the editor takes its cursor and scroll again.
+    pub fn toggle_formatted(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        t.formatted = !t.formatted;
+        t.restore_view = !t.formatted;
+        self.touch();
+    }
+
     pub fn toggle_mono(&mut self) {
         self.mono = !self.mono;
         self.touch();
@@ -405,6 +418,7 @@ impl Session {
                     stamp: t.stamp,
                     crlf: t.crlf,
                     bom: t.bom,
+                    formatted: Some(t.formatted),
                 })
                 .collect(),
             active: self.active,
@@ -471,6 +485,26 @@ mod tests {
         // the saved file itself was not touched: its edits are in the cache only
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "milk\n");
         assert!(!back.needs_write());
+    }
+
+    /// A Markdown file opens formatted and a text file as its text; Ctrl+E's choice comes back with the tabs.
+    #[test]
+    fn markdown_opens_formatted_and_the_choice_is_kept() {
+        let d = Scratch::new("formatted");
+        let store = d.store();
+        let (md, txt) = (d.0.join("README.md"), d.0.join("list.txt"));
+        std::fs::write(&md, "# Title\n").unwrap();
+        std::fs::write(&txt, "# not a heading\n").unwrap();
+        let mut s = fresh(&store);
+        s.open(&md).unwrap();
+        s.open(&txt).unwrap();
+        assert_eq!(s.tabs.iter().map(|t| t.formatted).collect::<Vec<_>>(), [true, false]);
+        s.toggle_formatted(0);
+        assert!(!s.tabs[0].formatted && s.tabs[0].restore_view, "back in the text, the editor takes its cursor again");
+        s.toggle_formatted(1);
+        write(&mut s, &store);
+        let back = fresh(&store);
+        assert_eq!(back.tabs.iter().map(|t| t.formatted).collect::<Vec<_>>(), [false, true]);
     }
 
     #[test]

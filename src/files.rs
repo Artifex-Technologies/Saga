@@ -76,7 +76,7 @@ pub fn suggested_name(title: &str) -> String {
     format!("{}.txt", if base.is_empty() { "Untitled" } else { base })
 }
 
-/// The desktop's file chooser (the FileChooser portal; in Yggdrasil it is Minos), as Saga MD and the Event Viewer ask it:
+/// The desktop's file chooser (the FileChooser portal; in Yggdrasil it is Minos), as the Event Viewer asks it:
 /// `OpenFile` for files to open, or `SaveFile` (given a name and a folder) for where to save. The files chosen; none when it
 /// was cancelled.
 pub fn choose(save: Option<(&str, Option<&Path>)>) -> Result<Vec<PathBuf>, String> {
@@ -89,7 +89,10 @@ pub fn choose(save: Option<(&str, Option<&Path>)>) -> Result<Vec<PathBuf>, Strin
     let proxy = zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", request, "org.freedesktop.portal.Request")
         .map_err(|e| e.to_string())?;
     let mut answers = proxy.receive_signal("Response").map_err(|e| e.to_string())?;
-    let filters: Vec<(&str, Vec<(u32, &str)>)> = vec![("Text files", vec![(0, "*.txt"), (1, "text/plain")]), ("All files", vec![(0, "*")])];
+    let filters: Vec<(&str, Vec<(u32, &str)>)> = vec![
+        ("Text and Markdown", vec![(0, "*.txt"), (0, "*.md"), (0, "*.markdown"), (1, "text/plain"), (1, "text/markdown")]),
+        ("All files", vec![(0, "*")]),
+    ];
     let mut opts: HashMap<&str, Value> = HashMap::new();
     opts.insert("handle_token", Value::from(token.as_str()));
     opts.insert("filters", Value::from(filters));
