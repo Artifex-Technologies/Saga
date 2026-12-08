@@ -22,8 +22,8 @@ use cache::Store;
 use eframe::egui::{
     self,
     text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat},
-    vec2, Align, Button, CornerRadius, FontFamily, FontId, Frame, Key, Layout, Margin, Modifiers, RichText, ScrollArea, Sense, TextEdit,
-    ViewportCommand,
+    vec2, Align, Align2, Button, CornerRadius, FontFamily, FontId, Frame, Key, Layout, Margin, Modifiers, RichText, ScrollArea, Sense,
+    TextEdit, ViewportCommand,
 };
 use session::{Notice, Session, DEFAULT_FONT_SIZE};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use yggdrasil_ui::chrome;
 use yggdrasil_ui::theme::{self, Palette};
+use yggdrasil_ui::widgets::{self, Glyph};
 
 const APP_ID: &str = "yggdrasil-notes";
 const APP_NAME: &str = "Notes";
@@ -74,16 +75,17 @@ enum Act {
     Reread,
 }
 
-/// Find (Ctrl+F) and replace (Ctrl+H), in the tab in front.
+/// Find (Ctrl+F) and replace (Ctrl+H), in the tab in front: a box at the top right of the text, as VS Code has it. Letters
+/// match in either case.
 struct FindBar {
     query: String,
     with: String,
-    case: bool,
+    /// The Replace row shown (the chevron, or Ctrl+H).
     replace: bool,
     hits: Vec<find::Match>,
     current: usize,
-    /// What `hits` were found for: the tab, its text's generation, the query and the case switch.
-    key: Option<(u64, u64, String, bool)>,
+    /// What `hits` were found for: the tab, its text's generation and the query.
+    key: Option<(u64, u64, String)>,
     /// Where the next search starts (after a replacement), instead of the cursor.
     from: Option<usize>,
     /// How many matches the formatted page drew last frame (a Markdown tab shown formatted counts these, not the text's).
@@ -148,6 +150,8 @@ struct App {
     s: Session,
     saver: Saver,
     _instance: Option<instance::Guard>,
+    /// Where the text (or the formatted page) was drawn last frame: Find's box sits at its top right.
+    text_rect: egui::Rect,
     /// Files other starts of Notes handed over, one list per start.
     inbox: Arc<Mutex<Vec<Vec<PathBuf>>>>,
     picked: Arc<Mutex<Option<Picked>>>,
@@ -192,6 +196,7 @@ impl App {
             s,
             _instance: instance,
             inbox,
+            text_rect: egui::Rect::NOTHING,
             picked: Arc::default(),
             picking: false,
             dark: true,
@@ -307,8 +312,9 @@ impl App {
         let find_open = self.find.is_some();
         let can_go_back = !self.back.is_empty();
         let mut acts: Vec<Act> = ctx.input_mut(|i| {
-            // the ones with Shift first: Ctrl+S would also take Ctrl+Shift+S
+            // the ones with Shift (or Alt) first: Ctrl+S would also take Ctrl+Shift+S
             [
+                (find_open && i.consume_key(ctrl | Modifiers::ALT, Key::Enter), Act::ReplaceAll),
                 (i.consume_key(cs, Key::S), Act::SaveAs),
                 (i.consume_key(cs, Key::T), Act::Reopen),
                 (i.consume_key(cs, Key::W), Act::CloseWindow),
@@ -385,8 +391,7 @@ impl App {
             }
             Act::FindStep(forward) => match &mut self.find {
                 Some(f) if find_count(f, self.s.tabs[i].formatted) > 0 => {
-                    let n = find_count(f, self.s.tabs[i].formatted);
-                    f.current = if forward { (f.current + 1) % n } else { (f.current + n - 1) % n };
+                    f.current = find::step(f.current, find_count(f, self.s.tabs[i].formatted), forward);
                     f.jump = true;
                 }
                 Some(_) => {}
@@ -460,7 +465,6 @@ impl App {
         let f = self.find.get_or_insert_with(|| FindBar {
             query: String::new(),
             with: String::new(),
-            case: false,
             replace,
             hits: vec![],
             current: 0,
@@ -473,7 +477,8 @@ impl App {
         if !picked.is_empty() && !picked.contains('\n') {
             f.query = picked;
         }
-        f.replace = replace;
+        // Ctrl+H opens the Replace row; Ctrl+F leaves it as it is
+        f.replace |= replace;
         f.focus = true;
         f.jump = true;
     }
@@ -481,13 +486,9 @@ impl App {
     fn replace_one(&mut self) {
         let i = self.s.active;
         let Some(f) = &mut self.find else { return };
-        let Some(m) = f.hits.get(f.current).cloned() else { return };
-        let mut text = self.s.tabs[i].text.clone();
-        if text.get(m.bytes.clone()).is_none() {
-            return;
-        }
-        text.replace_range(m.bytes.clone(), &f.with);
-        f.from = Some(m.chars.start + f.with.chars().count());
+        let Some(m) = f.hits.get(f.current) else { return };
+        let Some((text, next)) = find::replace_one(&self.s.tabs[i].text, m, &f.with) else { return };
+        f.from = Some(next);
         f.jump = true;
         self.s.set_text(i, text);
     }
@@ -495,7 +496,7 @@ impl App {
     fn replace_all(&mut self) {
         let i = self.s.active;
         let Some(f) = &self.find else { return };
-        let (text, n) = find::replace_all(&self.s.tabs[i].text, &f.query, &f.with, f.case);
+        let (text, n) = find::replace_all(&self.s.tabs[i].text, &f.query, &f.with);
         if n > 0 {
             self.s.set_text(i, text);
         }
@@ -533,7 +534,6 @@ impl App {
         self.tab_strip(ui, &pal, &mut acts);
         self.menu_bar(ui, &pal, &mut acts);
         self.notice_bar(ui, &pal, &mut acts);
-        self.find_bar(ui, &pal, &mut acts);
         self.status_bar(ui, &pal);
         self.undo_bar(ui, &pal, &mut acts);
         if !acts.is_empty() {
@@ -543,7 +543,17 @@ impl App {
             // the bars above were drawn before the change
             ctx.request_repaint();
         }
+        self.find_hits();
         self.editor(ui, &pal);
+        // Find's box over the text's top right corner, drawn after the text so it lies on top
+        let mut acts = vec![];
+        self.find_box(&ctx, &pal, &mut acts);
+        if !acts.is_empty() {
+            for a in acts {
+                self.act(&ctx, a, now);
+            }
+            ctx.request_repaint();
+        }
         chrome::outline(&ctx, &pal);
         self.window_title(&ctx);
         self.schedule(&ctx, now);
@@ -676,65 +686,92 @@ impl App {
         });
     }
 
-    fn find_bar(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+    /// Find's matches in the tab's text, found again when the tab, its text or the query changed (the current one is then the
+    /// first after the cursor, or after the last replacement).
+    fn find_hits(&mut self) {
         let Some(f) = &mut self.find else { return };
         let t = &self.s.tabs[self.s.active];
-        let count = find_count(f, t.formatted);
-        let key = (t.id, t.generation, f.query.clone(), f.case);
+        let key = (t.id, t.generation, f.query.clone());
         if f.key.as_ref() != Some(&key) {
-            f.hits = find::find_all(&t.text, &f.query, f.case);
+            f.hits = find::find_all(&t.text, &f.query);
             f.current = find::first_from(&f.hits, f.from.take().unwrap_or(t.cursor[0].min(t.cursor[1])));
             f.key = Some(key);
         }
-        egui::Panel::top("find").frame(Frame::new().fill(pal.field).inner_margin(Margin::symmetric(12, 6))).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let r = ui.add(TextEdit::singleline(&mut f.query).hint_text("Find").desired_width(240.0)).accessible_name("Find");
-                if std::mem::take(&mut f.focus) {
-                    r.request_focus();
-                }
-                f.jump |= r.changed();
-                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    acts.push(Act::FindStep(!ui.input(|i| i.modifiers.shift)));
-                    f.focus = true;
-                }
-                let said = match (f.query.is_empty(), count) {
-                    (true, _) => String::new(),
-                    (false, 0) => "No matches".into(),
-                    (false, n) => format!("{} of {n}", f.current + 1),
-                };
-                ui.label(RichText::new(said).color(pal.dim));
-                if ui.add_enabled(count > 1, Button::new("Previous")).on_hover_text("Shift+Enter or Shift+F3").clicked() {
-                    acts.push(Act::FindStep(false));
-                }
-                if ui.add_enabled(count > 1, Button::new("Next")).on_hover_text("Enter or F3").clicked() {
-                    acts.push(Act::FindStep(true));
-                }
-                ui.checkbox(&mut f.case, "Match case");
-                let more = ui.selectable_label(f.replace, "Replace…").on_hover_text("Ctrl+H").accessible_name("Show replace");
-                if more.clicked() {
-                    f.replace = !f.replace;
-                }
-                if ui.button("Close").on_hover_text("Esc").clicked() {
-                    acts.push(Act::CloseFind);
-                }
-            });
-            if f.replace {
+    }
+
+    /// Find's box, as VS Code has it, at the top right of the text: the chevron that shows or hides the Replace row, the Find
+    /// field, "1 of 2" (or "No results"), the previous and next match, and Close; below it the Replace field with Replace and
+    /// Replace All. Every button is named for screen readers, and every one is reached with Tab.
+    fn find_box(&mut self, ctx: &egui::Context, pal: &Palette, acts: &mut Vec<Act>) {
+        let formatted = self.s.tabs[self.s.active].formatted;
+        let Some(f) = &mut self.find else { return };
+        let count = find_count(f, formatted);
+        let area = if self.text_rect.is_positive() { self.text_rect } else { ctx.content_rect() };
+        let offset = area.right_top() - ctx.content_rect().right_top() + vec2(-22.0, 6.0);
+        egui::Area::new(egui::Id::unique("notes-find")).order(egui::Order::Foreground).anchor(Align2::RIGHT_TOP, offset).show(ctx, |ui| {
+            let frame = Frame::new()
+                .fill(pal.strip)
+                .stroke(egui::Stroke::new(1.0, pal.border))
+                .corner_radius(6)
+                .inner_margin(Margin::same(5))
+                .shadow(ui.style().visuals.popup_shadow);
+            frame.show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                 ui.horizontal(|ui| {
-                    let r = ui
-                        .add(TextEdit::singleline(&mut f.with).hint_text("Replace with").desired_width(240.0))
-                        .accessible_name("Replace with");
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        acts.push(Act::ReplaceOne);
+                    let (glyph, name) =
+                        if f.replace { (Glyph::ChevronDown, "Hide replace") } else { (Glyph::ChevronRight, "Show replace") };
+                    if widgets::icon_button(ui, pal, glyph, name, "Toggle Replace (Ctrl+H)").clicked() {
+                        f.replace = !f.replace;
+                    }
+                    let r = ui.add(TextEdit::singleline(&mut f.query).hint_text("Find").desired_width(210.0)).accessible_name("Find");
+                    if std::mem::take(&mut f.focus) {
                         r.request_focus();
                     }
-                    if ui.add_enabled(!f.hits.is_empty(), Button::new("Replace")).on_hover_text("Enter").clicked() {
-                        acts.push(Act::ReplaceOne);
+                    f.jump |= r.changed();
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        acts.push(Act::FindStep(!ui.input(|i| i.modifiers.shift)));
+                        f.focus = true;
                     }
-                    if ui.add_enabled(!f.hits.is_empty(), Button::new("Replace all")).clicked() {
-                        acts.push(Act::ReplaceAll);
+                    // a fixed width, so the buttons do not move as the count changes
+                    let said = find::count_label(f.current, count);
+                    let color = if count == 0 && !f.query.is_empty() { pal.red } else { pal.dim };
+                    ui.add_sized(vec2(74.0, 20.0), egui::Label::new(RichText::new(said).size(12.5).color(color)).truncate());
+                    ui.add_enabled_ui(count > 0, |ui| {
+                        let up = widgets::icon_button(ui, pal, Glyph::ArrowUp, "Previous match", "Previous match (Shift+Enter, Shift+F3)");
+                        if up.clicked() {
+                            acts.push(Act::FindStep(false));
+                        }
+                        let down = widgets::icon_button(ui, pal, Glyph::ArrowDown, "Next match", "Next match (Enter, F3)");
+                        if down.clicked() {
+                            acts.push(Act::FindStep(true));
+                        }
+                    });
+                    if widgets::icon_button(ui, pal, Glyph::Close, "Close", "Close (Escape)").clicked() {
+                        acts.push(Act::CloseFind);
                     }
                 });
-            }
+                if f.replace {
+                    ui.horizontal(|ui| {
+                        // under the Find field, past the chevron
+                        ui.add_space(24.0);
+                        let r = ui
+                            .add(TextEdit::singleline(&mut f.with).hint_text("Replace").desired_width(210.0))
+                            .accessible_name("Replace with");
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.alt) {
+                            acts.push(Act::ReplaceOne);
+                            r.request_focus();
+                        }
+                        ui.add_enabled_ui(count > 0, |ui| {
+                            if ui.button("Replace").on_hover_text("Replace (Enter)").clicked() {
+                                acts.push(Act::ReplaceOne);
+                            }
+                            if ui.button("Replace All").on_hover_text("Replace All (Ctrl+Alt+Enter)").clicked() {
+                                acts.push(Act::ReplaceAll);
+                            }
+                        });
+                    });
+                }
+            });
         });
     }
 
@@ -816,7 +853,7 @@ impl App {
         let mut changed = false;
         let mut cursor = tab.cursor;
         let mut scroll = tab.scroll;
-        egui::CentralPanel::default().frame(Frame::new().fill(pal.field)).show(ui, |ui| {
+        let shown = egui::CentralPanel::default().frame(Frame::new().fill(pal.field)).show(ui, |ui| {
             let size = ui.available_size();
             let area = if wrap { ScrollArea::vertical() } else { ScrollArea::both() };
             let mut area = area.id_salt(("notes-scroll", tab.id)).auto_shrink([false, false]);
@@ -855,6 +892,7 @@ impl App {
             let offset = out.state.clamped_offset();
             scroll = [offset.x, offset.y];
         });
+        self.text_rect = shown.response.rect;
         if changed {
             self.s.edited(i);
         }
@@ -871,24 +909,23 @@ impl App {
             self.page = Some((id, generation, md::parse(&t.text)));
         }
         let blocks = self.page.as_ref().map(|p| p.2.as_slice()).unwrap_or_default();
-        let (query, case, current, jump) = match &mut self.find {
-            Some(f) => (f.query.clone(), f.case, f.current, std::mem::take(&mut f.jump)),
-            None => (String::new(), false, 0, false),
+        let (query, current, jump) = match &mut self.find {
+            Some(f) => (f.query.clone(), f.current, std::mem::take(&mut f.jump)),
+            None => (String::new(), 0, false),
         };
         let look = page::Look {
             pal,
             zoom: self.s.font_size / DEFAULT_FONT_SIZE,
             dir: t.path.as_deref().and_then(Path::parent),
             find: &query,
-            case,
             current,
             jump,
         };
         let anchor = &mut self.anchor;
-        let out = egui::CentralPanel::default()
-            .frame(Frame::new().fill(pal.bg))
-            .show(ui, |ui| page::show(ui, id, blocks, &look, anchor, false))
-            .inner;
+        let shown =
+            egui::CentralPanel::default().frame(Frame::new().fill(pal.bg)).show(ui, |ui| page::show(ui, id, blocks, &look, anchor, false));
+        self.text_rect = shown.response.rect;
+        let out = shown.inner;
         if self.anchor.is_some() {
             let now = Instant::now();
             let until = *self.anchor_until.get_or_insert(now + Duration::from_millis(1500));
@@ -1272,18 +1309,20 @@ mod tests {
             "Keep mine",
             "Reload",
             "Find",
-            "Previous",
-            "Next",
-            "Match case",
-            "Show replace",
+            "Previous match",
+            "Next match",
+            "Close",
+            "Hide replace",
             "Replace with",
             "Replace",
-            "Replace all",
+            "Replace All",
             "Undo",
             "Minimize",
         ] {
             assert!(names.contains(want), "{want} missing from {names:?}");
         }
+        // letters match in either case: there is no switch for it
+        assert!(!names.iter().any(|n| n.to_lowercase().contains("case")), "{names:?}");
         assert!(names.iter().any(|n| n.starts_with("Text of ")), "the editor is named: {names:?}");
     }
 
@@ -1314,7 +1353,7 @@ mod tests {
                 }
             }
         }
-        assert!(reached.contains(&editor) && all.len() > 25, "{} controls", all.len());
+        assert!(reached.contains(&editor) && all.len() >= 25, "{} controls", all.len());
         let missed: Vec<_> = all.difference(&reached).collect();
         assert!(missed.is_empty(), "{} of {} controls not reached with Tab: {missed:?}", missed.len(), all.len());
     }
@@ -1354,6 +1393,41 @@ mod tests {
         assert!(!app.s.tabs[0].formatted, "Ctrl+E shows the text");
         frame(&ctx, &mut app, vec![]);
         assert_eq!(app.find.as_ref().unwrap().hits.len(), 3);
+    }
+
+    /// Ctrl+F opens the box with the field to type in; F3 and Shift+F3 go round the end; Ctrl+H opens the Replace row, and
+    /// Ctrl+Alt+Enter replaces every match, letters in either case; Esc closes it.
+    #[test]
+    fn the_find_box_finds_goes_round_and_replaces() {
+        let d = Scratch::new("find-box");
+        let ctx = egui::Context::default();
+        let mut s = Session::restore(d.store().load());
+        s.set_text(0, "Cat cat CAT dog".into());
+        let mut app = App::new(&ctx, d.store(), s, None);
+        frame(&ctx, &mut app, vec![key(Key::F, Modifiers::COMMAND)]);
+        assert!(app.find.as_ref().is_some_and(|f| !f.replace), "Ctrl+F: the box without the Replace row");
+        frame(&ctx, &mut app, vec![egui::Event::Text("cat".into())]);
+        frame(&ctx, &mut app, vec![]);
+        let f = app.find.as_ref().unwrap();
+        assert_eq!((f.query.as_str(), f.hits.len(), f.current), ("cat", 3, 0), "typed into the field, three matches");
+        let current = |app: &App| app.find.as_ref().unwrap().current;
+        for want in [1, 2, 0] {
+            frame(&ctx, &mut app, vec![key(Key::F3, Modifiers::NONE)]);
+            assert_eq!(current(&app), want);
+        }
+        frame(&ctx, &mut app, vec![key(Key::F3, Modifiers::SHIFT)]);
+        assert_eq!(current(&app), 2, "before the first comes the last");
+        frame(&ctx, &mut app, vec![key(Key::H, Modifiers::COMMAND)]);
+        assert!(app.find.as_ref().unwrap().replace, "Ctrl+H opens the Replace row");
+        frame(&ctx, &mut app, vec![key(Key::F, Modifiers::COMMAND)]);
+        assert!(app.find.as_ref().unwrap().replace, "Ctrl+F leaves it open");
+        app.find.as_mut().unwrap().with = "bird".into();
+        frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::CTRL | Modifiers::ALT)]);
+        assert_eq!(app.s.tabs[0].text, "bird bird bird dog");
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.find.as_ref().unwrap().hits.is_empty());
+        frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(app.find.is_none(), "Esc closes the box");
     }
 
     #[test]

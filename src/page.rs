@@ -158,10 +158,8 @@ struct Page<'a> {
     anchor: &'a mut Option<String>,
     clicked: &'a mut Option<String>,
     copied: &'a mut bool,
-    /// what Find looks for (empty: nothing) and with which case switch, the current match, and where each match was drawn, in
-    /// page order
+    /// what Find looks for (empty: nothing), the current match, and where each match was drawn, in page order
     find: &'a str,
-    case: bool,
     current: usize,
     hits: &'a mut Vec<Rect>,
 }
@@ -197,7 +195,6 @@ pub struct Look<'a> {
     pub zoom: f32,
     pub dir: Option<&'a Path>,
     pub find: &'a str,
-    pub case: bool,
     pub current: usize,
     pub jump: bool,
 }
@@ -240,7 +237,6 @@ pub fn show(ui: &mut egui::Ui, id: u64, blocks_: &[Block], look: &Look, anchor: 
                     clicked: &mut out.clicked,
                     copied: &mut out.copied,
                     find: look.find,
-                    case: look.case,
                     current: look.current,
                     hits: &mut out.hits,
                 };
@@ -262,8 +258,8 @@ pub fn show(ui: &mut egui::Ui, id: u64, blocks_: &[Block], look: &Look, anchor: 
 }
 
 /// Where Find's query is in a run of the page's text, in bytes (find.rs: the same matches as in the source).
-fn find_ranges(text: &str, query: &str, case: bool) -> Vec<std::ops::Range<usize>> {
-    find::find_all(text, query, case).into_iter().map(|m| m.bytes).collect()
+fn find_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    find::find_all(text, query).into_iter().map(|m| m.bytes).collect()
 }
 
 fn blocks(ui: &mut egui::Ui, c: &mut Page, bs: &[Block]) {
@@ -354,7 +350,7 @@ fn inlines(ui: &mut egui::Ui, c: &mut Page, inl: &[Inline], size: f32, heading: 
                         rt
                     };
                     // the run in pieces around Find's matches (a match is marked, the current one in the accent)
-                    let hits = find_ranges(text, c.find, c.case);
+                    let hits = find_ranges(text, c.find);
                     let mut pieces: Vec<(std::ops::Range<usize>, bool)> = vec![];
                     let mut at = 0;
                     for h in &hits {
@@ -465,7 +461,7 @@ fn code_block(ui: &mut egui::Ui, c: &mut Page, lang: &str, text: &str) {
             // coloured by the block's language (highlight.rs); one it does not know is plain
             let mut job = egui::text::LayoutJob::default();
             let spans = highlight::spans(lang, text);
-            let hits = find_ranges(text, c.find, c.case);
+            let hits = find_ranges(text, c.find);
             // pieces cut at both the colours' and Find's edges
             let mut cuts: Vec<usize> =
                 spans.iter().flat_map(|(_, r)| [r.start, r.end]).chain(hits.iter().flat_map(|r| [r.start, r.end])).collect();
@@ -648,8 +644,8 @@ mod tests {
 
     #[test]
     fn the_page_finds_what_the_source_finds() {
-        assert_eq!(find_ranges("Proteus reads proteus", "PROTEUS", false), [0..7, 14..21]);
-        assert_eq!(find_ranges("café Café", "café", false), [0..5, 6..11]);
-        assert!(find_ranges("anything", "", false).is_empty());
+        assert_eq!(find_ranges("Proteus reads proteus", "PROTEUS"), [0..7, 14..21]);
+        assert_eq!(find_ranges("café Café", "café"), [0..5, 6..11]);
+        assert!(find_ranges("anything", "").is_empty());
     }
 }

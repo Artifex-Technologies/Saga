@@ -26,8 +26,13 @@ desktop, in the system font.
   Keep mine, or Reload. If the file is gone, the bar says that and the text stays as unsaved. Neither side is ever dropped
   without asking.
 - **Paste is plain text, always** (below), so Notes doubles as a way to clean text between apps.
-- **Find and replace.** Ctrl+F finds, Ctrl+H replaces; Enter or F3 for the next match, Shift+F3 for the one before, Match case,
-  Replace and Replace all. Every match is marked, the current one in the accent colour.
+- **Find and replace.** A box at the top right of the text, as VS Code has it. Ctrl+F opens it at the Find field; beside the
+  field "1 of 3" (or "No results"), the arrows for the previous and next match (Shift+Enter and Enter in the field, Shift+F3
+  and F3 anywhere; after the last comes the first again) and × to close it (Esc). The chevron on its left (› closed, ⌄ open)
+  shows the Replace row, and Ctrl+H opens the box with it: the Replace field, **Replace** (Enter in that field) and **Replace
+  All** (Ctrl+Alt+Enter). Letters match in either case; there is no Match case switch. Every match is marked in the text, the
+  current one in the accent colour. Every button has a name for screen readers and a tooltip with its key, and Tab reaches
+  each of them.
 - **Markdown.** Below.
 - **View.** Word wrap (Alt+Z), a monospace font, the text size (Ctrl+plus, Ctrl+minus, Ctrl+0, or Ctrl+wheel). The bar at the
   bottom shows the line and column, the characters (and how many are selected), the zoom, wrap, the line ends and the encoding.
@@ -54,8 +59,8 @@ view at a time.
   JSON (keywords, strings, numbers, comments; a scanner of its own, no grammar files); other languages show plain.
 - The page is made again from the text only when the text changes; Ctrl+plus and Ctrl+minus size it with the rest.
 - Find works on the page too: it marks and counts the matches the page shows (a link's address or the Markdown marks are not
-  on the page, so they are not counted). Replace works in the source: on a formatted page Replace and Replace all switch the
-  tab to its source first (Replace all then replaces there at once).
+  on the page, so they are not counted). Replace works in the source: on a formatted page Replace and Replace All switch the
+  tab to its source first (Replace All then replaces there at once; Replace shows the match, and the next Replace replaces it).
 - When another program changes the file, the tab follows it when Notes comes back to the front, or at F5 (with edits of
   its own here, it asks first: Keep mine or Reload).
 
@@ -109,7 +114,11 @@ another start knocks.
   emoji and joiners kept; paste events cleaned and pictures dropped.
 - `files`: line ends and a byte order mark come back on save; folders, binary and non-UTF-8 files are not opened; an untitled
   tab is offered under its title.
-- `find`: matches with and without case, replace all, the next match from the cursor.
+- `find`: matches in either case counted in characters and bytes, Unicode letters (a letter whose capital is two letters
+  matches only itself), an empty query finding nothing, overlapping matches counted once from the left, next and previous
+  going round the end, Replace and Replace All, the next match from the cursor, and "3 of 4" / "No results".
+- The find box: Ctrl+F opens it at the field, F3 and Shift+F3 go round the end, Ctrl+H opens the Replace row (Ctrl+F leaves it
+  open), Ctrl+Alt+Enter replaces every match, Esc closes it; no control is about case.
 - `md`, `highlight`, `page`: the Markdown tree (headings and their anchors, lists, tables, alerts, HTML kept inert), the code
   colours per language, where links go (anchors, web, other files, file:// addresses) and which files are Markdown.
 - The Markdown view: a `.md` file opens formatted and a `.txt` as text, the choice kept with the tabs; Find counts the page's
