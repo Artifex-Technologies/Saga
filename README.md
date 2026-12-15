@@ -84,11 +84,18 @@ started with a file (a double-click in Minos, `yggdrasil-notes FILE`) it opens a
   only the list: no file is touched.
 - **Folders**: the real folders of `~/Documents/Notes` (the same ones Minos shows); a click lists a folder's notes under it, New
   folder makes a real folder in it.
+- **Tags**: every tag the notes in `~/Documents/Notes` and in Recent have (not a search of the whole home folder), each with
+  its colour's dot and how many notes have it; a click lists those notes under it. Right-click a note > Tags: a checkmark for
+  each known tag (the seven colours and my own), ticked or unticked without the menu closing, and a box to type a new one
+  (Enter adds it). A note's coloured tags show as dots at the right of its name. The tags are the file's own, in its
+  `user.xdg.tags` attribute (`getfattr -n user.xdg.tags FILE` shows them), or on a disk without such attributes in the
+  shared fallback store, with the colours and names Minos uses too ([packages/tags](../tags/README.md)).
 - **Moving a note**: drag it onto a folder, or right-click > Move to. Inside the Notes folder it simply moves. A file from
   anywhere else asks first, saying where it lives: Move, Copy instead (the original stays as it was) or Cancel. A note's
   `Name.assets` folder (its pictures) moves or is copied with it; a file from outside also brings the local pictures it links
   to into that folder, and the links in the moved or copied note are rewritten to them (on Copy the original is untouched).
-  The note's tab, Recent and Pinned follow a move.
+  The note's tab, Recent and Pinned follow a move, and its tags (and those of its pictures) follow a move, a rename and a
+  copy.
 
 Notes in `~/Documents/Notes` are written to their files as I type, half a second after the last change (with the tabs' own
 beat), unless another program changed or removed the file meanwhile (the tab's bar asks then). Files anywhere else are saved
@@ -141,7 +148,8 @@ another start knocks.
   neither text is dropped; a file opened twice comes to the front instead.
 - `clean`: CR LF, lone CR and the Unicode separators made newlines, control characters and a byte order mark dropped, letters,
   emoji and joiners kept; paste events cleaned and pictures dropped.
-- `files`: line ends and a byte order mark come back on save; folders, binary and non-UTF-8 files are not opened; an untitled
+- `files`: line ends and a byte order mark come back on save; a tagged note keeps its tags (and any other `user.` attribute)
+  after a save, and on a disk without attributes (forced) its tags in the fallback store; folders, binary and non-UTF-8 files are not opened; an untitled
   tab is offered under its title.
 - `find`: matches in either case counted in characters and bytes, Unicode letters (a letter whose capital is two letters
   matches only itself), an empty query finding nothing, overlapping matches counted once from the left, next and previous
@@ -160,11 +168,16 @@ another start knocks.
   folders, listed without hidden and `.assets` ones; the sidebar closed when started with a file, else as left; picture
   addresses found in `![](...)` and `<img src>`; a README from outside copied in brings its assets folder and linked pictures
   (links rewritten, the original and its pictures untouched), and a move inside the Notes folder that has to number the name
-  renames the assets folder and the links with it.
+  renames the assets folder and the links with it; a tagged note keeps its tags when named from its first line, renamed, moved
+  and copied (the copy has them too, and so do its pictures), with the attribute and with the fallback store (forced).
 - The sidebar: New note writes its text without a save key and names it once; a file outside the Notes folder still waits for
   Ctrl+S; a move from outside asks (the question names where the file lives) and Cancel and Copy instead leave the original,
   Move takes it and its tab follows; inside the Notes folder a move does not ask; Clear all history asks first; every sidebar
-  control has a name for screen readers; Search finds by text; Ctrl+Shift+L hides it and that is remembered.
+  control has a name for screen readers; Search finds by text; Ctrl+Shift+L hides it and that is remembered. Tags: a tag set
+  from the sidebar is in the file's attribute in the known spelling; Tags lists the tags of the Notes folder's and Recent's
+  notes with their counts (a tagged file elsewhere that was never opened is not listed), a click lists the notes, a row names
+  its tags; the right-click menu's Tags submenu opens with a named checkmark per tag and the New tag box; an untagged tag
+  leaves the list.
 - The window: every control has a name for screen readers, Tab and Shift+Tab reach every control, and keys that come faster than
   the frames (Ctrl+T and typing) act in the order they came.
 

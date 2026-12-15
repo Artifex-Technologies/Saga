@@ -4400,8 +4400,19 @@ dependencies = [
  "serde",
  "serde_json",
  "yggdrasil-conf",
+ "yggdrasil-tags",
  "yggdrasil-ui",
  "zbus",
+]
+
+[[package]]
+name = "yggdrasil-tags"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "yggdrasil-conf",
 ]
 
 [[package]]

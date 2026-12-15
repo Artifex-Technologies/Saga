@@ -42,7 +42,10 @@ pub fn read(path: &Path) -> Result<Read, String> {
 }
 
 /// Saves by writing a new copy beside the file (flushed to the disk) and renaming it over the file, so a crash never leaves
-/// half a file; the file keeps its permissions. Where the folder cannot take a new file, the file itself is written.
+/// half a file; the file keeps its permissions and its extended attributes (its tags, `user.xdg.tags`, among them: the copy is
+/// given them before the rename). Where the folder cannot take a new file, or the copy cannot take the attributes, the file
+/// itself is written (which keeps them). On a disk without attributes the tags are in the shared fallback store, by the file's
+/// path, which a save does not change.
 pub fn write(path: &Path, text: &str, crlf: bool, bom: bool) -> Result<Option<Stamp>, String> {
     let mut out = String::with_capacity(text.len() + 3);
     if bom {
@@ -59,10 +62,17 @@ pub fn write(path: &Path, text: &str, crlf: bool, bom: bool) -> Result<Option<St
     let mode = fs::metadata(&target).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
     let failed = |e: std::io::Error| format!("Not saved: {e}");
     match cache::stage(dir, &format!(".{name}.notes-{}.tmp", std::process::id()), out.as_bytes(), mode) {
-        Ok(tmp) => cache::publish(&tmp, &target).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            failed(e)
-        })?,
+        Ok(tmp) => {
+            if target.exists() && yggdrasil_tags::xattr::carry(&target, &tmp).is_err() {
+                let _ = fs::remove_file(&tmp);
+                fs::write(&target, out).map_err(failed)?;
+                return Ok(Stamp::of(&target));
+            }
+            cache::publish(&tmp, &target).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                failed(e)
+            })?
+        }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => fs::write(&target, out).map_err(failed)?,
         Err(e) => return Err(failed(e)),
     }
@@ -145,6 +155,41 @@ mod tests {
         assert_eq!(stamp, Stamp::of(&p));
         assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
         assert!(fs::read_dir(&d.0).unwrap().count() == 1, "no temporary file is left");
+    }
+
+    /// A tagged note saved (a new copy renamed over it) keeps its tags, and any other `user.` attribute it had.
+    #[test]
+    fn a_tagged_note_keeps_its_tags_after_a_save() {
+        let d = Scratch::new("files-tags");
+        let p = d.0.join("plan.md");
+        fs::write(&p, "# Plan\n").unwrap();
+        let tags = yggdrasil_tags::Tags::at(d.0.join("tags"));
+        if tags.set(&p, &["Red".to_string(), "Work".to_string()]).unwrap() != yggdrasil_tags::Where::Attribute {
+            eprintln!("no user extended attributes in {}; skipped", d.0.display());
+            return;
+        }
+        yggdrasil_tags::xattr::set(&p, "user.other", b"kept").unwrap();
+        write(&p, "# Plan\nmore\n", false, false).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "# Plan\nmore\n");
+        assert_eq!(yggdrasil_tags::xattr::get(&p, yggdrasil_tags::ATTR).unwrap().unwrap(), b"Red,Work");
+        assert_eq!(yggdrasil_tags::xattr::get(&p, "user.other").unwrap().unwrap(), b"kept");
+        assert_eq!(tags.get(&p).unwrap(), ["Red", "Work"]);
+        // a new file saved for the first time has nothing to carry
+        let q = d.0.join("new.md");
+        write(&q, "x", false, false).unwrap();
+        assert!(tags.get(&q).unwrap().is_empty());
+    }
+
+    /// On a disk without attributes (forced) the tags are kept by path in the fallback store, and a save keeps the path.
+    #[test]
+    fn a_save_keeps_tags_in_the_fallback_store() {
+        let d = Scratch::new("files-fallback");
+        let p = d.0.join("plan.md");
+        fs::write(&p, "# Plan\n").unwrap();
+        let tags = yggdrasil_tags::Tags::fallback_only(d.0.join("tags"));
+        tags.set(&p, &["Blue".to_string()]).unwrap();
+        write(&p, "# Plan\nmore\n", false, false).unwrap();
+        assert_eq!(tags.get(&p).unwrap(), ["Blue"]);
     }
 
     #[test]

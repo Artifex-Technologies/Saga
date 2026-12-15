@@ -1,21 +1,27 @@
-//! The sidebar, as iPad's Notes has it: a search box, Pinned, Recent and the folders of the Notes folder (library.rs), shown or
-//! hidden with its button at the left of the menu bar or Ctrl+Shift+L. A note in a list opens in a tab with a click; right-click
-//! pins it, renames it (a note in the Notes folder), moves it into a folder or takes it off Recent; dragging it onto a folder
-//! moves it there. A note from outside the Notes folder is moved only after a question (Move, Copy instead or Cancel) that says
-//! where it lives now.
+//! The sidebar, as iPad's Notes has it: a search box, Pinned, Recent, the folders of the Notes folder (library.rs) and Tags,
+//! shown or hidden with its button at the left of the menu bar or Ctrl+Shift+L. A note in a list opens in a tab with a click;
+//! right-click pins it, renames it (a note in the Notes folder), moves it into a folder, tags it (checkmarks, and a box to type a
+//! new tag) or takes it off Recent; dragging it onto a folder moves it there. A note's coloured tags show as dots on its row; Tags
+//! lists every tag the notes of the Notes folder and Recent have, and a click lists the notes with it. The tags are the files'
+//! own (`yggdrasil-tags`, shared with Minos). A note from outside the Notes folder is moved only after a question (Move, Copy
+//! instead or Cancel) that says where it lives now.
 //!
 //! Notes in the Notes folder are saved as they are typed (with the tabs' own write, half a second after the last change); a note
 //! made with New note is a real Markdown file at once and named from its first line once that line is done (or its tab is left).
 //! Files anywhere else are saved with Ctrl+S as before.
 //!
-//! Light: the lists are read from the disk only when something changed them (a note opened, moved or made, the window back in
-//! front, the sidebar opened), never every frame; the search reads the notes once per query.
+//! Light: the lists (and the listed notes' tags) are read from the disk only when something changed them (a note opened, moved,
+//! made or tagged, the window back in front, the sidebar opened), never every frame; the search reads the notes once per query.
 
 use crate::library::{self, Library, Mode, Preview};
 use crate::{files, App};
-use eframe::egui::{self, vec2, Align, Button, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit};
+use eframe::egui::containers::menu::{MenuConfig, SubMenuButton};
+use eframe::egui::{
+    self, vec2, Align, Button, CornerRadius, Frame, Key, Layout, Margin, PopupCloseBehavior, RichText, ScrollArea, Sense, Stroke, TextEdit,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use yggdrasil_tags::{Colour, Registry, Tag};
 use yggdrasil_ui::theme::Palette;
 use yggdrasil_ui::widgets::{self, Glyph};
 
@@ -43,6 +49,10 @@ pub enum Side {
     Move(PathBuf, PathBuf),
     /// The question's answer for a note from outside.
     Relocate(PathBuf, PathBuf, Mode),
+    /// A tag put on a note (true) or taken off it.
+    Tag(PathBuf, String, bool),
+    /// A tag's notes listed (again: hidden).
+    ShowTag(String),
     Cancel,
 }
 
@@ -67,6 +77,9 @@ pub enum Dialog {
     },
 }
 
+/// Notes as a list shows them.
+type Rows = Vec<(PathBuf, Preview)>;
+
 /// A note being dragged onto a folder.
 struct Dragged(PathBuf);
 
@@ -81,6 +94,13 @@ pub struct Sidebar {
     folders: Vec<(PathBuf, usize)>,
     listed: Vec<PathBuf>,
     previews: HashMap<PathBuf, Preview>,
+    /// The tag whose notes are listed.
+    pub tag: Option<String>,
+    /// The tags of the listed notes (those with any), read with the lists.
+    tags_of: HashMap<PathBuf, Vec<String>>,
+    /// Every tag those notes have, in the known tags' order and then by name, each with its notes.
+    tagged: Vec<(String, Vec<PathBuf>)>,
+    registry: Option<Registry>,
     /// The lists are to be read again before they are drawn.
     pub stale: bool,
     pub dialog: Option<Dialog>,
@@ -148,12 +168,38 @@ pub fn toggle_button(ui: &mut egui::Ui, pal: &Palette, open: bool) -> egui::Resp
     resp.on_hover_text(format!("{name} (Ctrl+Shift+L)"))
 }
 
-/// A note in a list: its name, and under it the date and its first line, as one button for screen readers. It can be dragged
-/// onto a folder.
-fn note_row(ui: &mut egui::Ui, pal: &Palette, path: &Path, p: &Preview, date: &str, current: bool) -> egui::Response {
+/// A tag's dot: filled in its colour, or a ring for a tag without one.
+fn dot(painter: &egui::Painter, pal: &Palette, at: egui::Pos2, colour: Option<Colour>) {
+    match colour {
+        Some(c) => {
+            let [r, g, b] = c.rgb();
+            painter.circle_filled(at, 4.0, egui::Color32::from_rgb(r, g, b));
+        }
+        None => {
+            painter.circle_stroke(at, 3.5, Stroke::new(1.2, pal.dim));
+        }
+    }
+}
+
+/// A note in a list: its name, and under it the date and its first line, as one button for screen readers (with its tags). Its
+/// coloured tags are dots at the right of its name. It can be dragged onto a folder.
+#[allow(clippy::too_many_arguments)]
+fn note_row(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    path: &Path,
+    p: &Preview,
+    date: &str,
+    current: bool,
+    tags: &[String],
+    reg: &Registry,
+) -> egui::Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click_and_drag());
-    let name = if p.first.is_empty() { format!("{}, {date}", p.title) } else { format!("{}, {date}, {}", p.title, p.first) };
+    let mut name = if p.first.is_empty() { format!("{}, {date}", p.title) } else { format!("{}, {date}, {}", p.title, p.first) };
+    if !tags.is_empty() {
+        name.push_str(&format!(", tags: {}", tags.join(", ")));
+    }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, &name));
     resp.dnd_set_drag_payload(Dragged(path.to_path_buf()));
     let painter = ui.painter().with_clip_rect(rect.shrink(1.0));
@@ -166,7 +212,13 @@ fn note_row(ui: &mut egui::Ui, pal: &Palette, path: &Path, p: &Preview, date: &s
     let (x, top) = (rect.left() + 10.0, rect.top() + 5.0);
     let title = egui::FontId::proportional(14.0);
     let small = egui::FontId::proportional(12.0);
-    painter.text(egui::pos2(x, top), egui::Align2::LEFT_TOP, &p.title, title, pal.text);
+    let colours: Vec<Colour> = tags.iter().filter_map(|t| reg.colour(t)).take(6).collect();
+    let dots_w = if colours.is_empty() { 0.0 } else { colours.len() as f32 * 7.0 + 12.0 };
+    for (i, c) in colours.iter().enumerate() {
+        dot(&painter, pal, egui::pos2(rect.right() - 12.0 - (colours.len() - 1 - i) as f32 * 7.0, top + 9.0), Some(*c));
+    }
+    let title_clip = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - dots_w, rect.bottom())).intersect(rect.shrink(1.0));
+    painter.with_clip_rect(title_clip).text(egui::pos2(x, top), egui::Align2::LEFT_TOP, &p.title, title, pal.text);
     let sub = if p.first.is_empty() { date.to_string() } else { format!("{date}   {}", p.first) };
     painter.text(egui::pos2(x, top + 18.0), egui::Align2::LEFT_TOP, sub, small, pal.dim);
     resp.on_hover_text(path.display().to_string())
@@ -198,6 +250,32 @@ fn folder_row(ui: &mut egui::Ui, pal: &Palette, name: &str, depth: usize, select
     resp.on_hover_text("Click to list its notes; drop a note here to move it here")
 }
 
+/// A tag in the Tags section: its dot, its name and how many notes have it; a click lists them.
+fn tag_row(ui: &mut egui::Ui, pal: &Palette, name: &str, colour: Option<Colour>, count: usize, selected: bool) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    let notes = if count == 1 { "1 note".to_string() } else { format!("{count} notes") };
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, format!("Tag {name}, {notes}")));
+    let painter = ui.painter().with_clip_rect(rect);
+    if selected || resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(6), if selected { pal.select } else { pal.hover });
+    }
+    if resp.has_focus() {
+        painter.rect_stroke(rect.shrink(1.0), CornerRadius::same(6), Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
+    }
+    let y = rect.center().y;
+    dot(&painter, pal, egui::pos2(rect.left() + 17.0, y), colour);
+    painter.text(egui::pos2(rect.left() + 30.0, y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), pal.text);
+    painter.text(
+        egui::pos2(rect.right() - 8.0, y),
+        egui::Align2::RIGHT_CENTER,
+        count.to_string(),
+        egui::FontId::proportional(12.0),
+        pal.dim,
+    );
+    resp.on_hover_text("Click to list its notes")
+}
+
 fn heading(ui: &mut egui::Ui, pal: &Palette, text: &str) {
     ui.label(RichText::new(text).size(12.5).strong().color(pal.dim));
 }
@@ -223,6 +301,26 @@ impl App {
         for p in shown {
             side.previews.entry(p).or_insert_with_key(|p| library::preview(p, None));
         }
+        // the tags of the notes in the Notes folder and Recent (never a scan of the home folder)
+        let reg = self.lib.tags.registry();
+        side.tags_of.clear();
+        for p in self.lib.all_notes() {
+            if let Ok(t) = self.lib.tags.get(&p) {
+                if !t.is_empty() {
+                    side.tags_of.insert(p, t);
+                }
+            }
+        }
+        side.tagged = tagged(&reg, &side.tags_of);
+        for (_, notes) in &side.tagged {
+            for p in notes {
+                side.previews.entry(p.clone()).or_insert_with_key(|p| library::preview(p, None));
+            }
+        }
+        if side.tag.as_ref().is_some_and(|t| !side.tagged.iter().any(|(n, _)| n == t)) {
+            side.tag = None;
+        }
+        side.registry = Some(reg);
         side.stale = false;
     }
 
@@ -281,7 +379,15 @@ impl App {
         let targets: Vec<(PathBuf, String)> = std::iter::once((lib.root.clone(), "Notes".to_string()))
             .chain(folders.iter().map(|(f, _)| (f.clone(), folder_label(&lib.root, f))))
             .collect();
-        let menu = RowMenu { lib, targets: &targets };
+        let reg = side.registry.clone().unwrap_or_else(|| Registry { tags: vec![] });
+        // the menu offers the known tags and any other tag a listed note has (set by another program)
+        let known = reg.with(side.tagged.iter().map(|(n, _)| n.as_str()));
+        let tagged: Vec<(String, Option<Colour>, Rows)> =
+            side.tagged.iter().map(|(n, ps)| (n.clone(), reg.colour(n), ps.iter().map(|p| (p.clone(), row_of(p))).collect())).collect();
+        let tags_of = &side.tags_of;
+        let no_tags: Vec<String> = vec![];
+        let tags_on = |p: &Path| tags_of.get(p).unwrap_or(&no_tags);
+        let menu = RowMenu { lib, targets: &targets, tags_of, known: &known, pal };
 
         let frame = Frame::new().fill(pal.strip).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 4 });
         egui::Panel::left("sidebar").frame(frame).resizable(true).default_size(WIDTH).size_range(WIDTH_RANGE).show(ui, |ui| {
@@ -308,7 +414,7 @@ impl App {
                     }
                     for (p, pv) in found {
                         let date = when(pv.modified, now);
-                        let r = note_row(ui, pal, p, pv, &date, active.as_ref() == Some(p));
+                        let r = note_row(ui, pal, p, pv, &date, active.as_ref() == Some(p), tags_on(p), &reg);
                         menu.attach(&r, p, false, &mut out);
                     }
                     return;
@@ -318,7 +424,7 @@ impl App {
                     ui.add_space(2.0);
                     for (p, pv) in &pins {
                         let date = when(pv.modified, now);
-                        let r = note_row(ui, pal, p, pv, &date, active.as_ref() == Some(p));
+                        let r = note_row(ui, pal, p, pv, &date, active.as_ref() == Some(p), tags_on(p), &reg);
                         menu.attach(&r, p, false, &mut out);
                     }
                     ui.add_space(8.0);
@@ -339,7 +445,7 @@ impl App {
                 }
                 for (p, pv, opened) in &recent {
                     let date = when(*opened, now);
-                    let r = note_row(ui, pal, p, pv, &date, active.as_ref() == Some(p));
+                    let r = note_row(ui, pal, p, pv, &date, active.as_ref() == Some(p), tags_on(p), &reg);
                     menu.attach(&r, p, true, &mut out);
                 }
                 ui.add_space(8.0);
@@ -352,11 +458,14 @@ impl App {
                         }
                     });
                 });
-                if !root_there {
+                let rows: Vec<(PathBuf, usize, bool)> = if root_there {
+                    std::iter::once((lib.root.clone(), 0usize, true))
+                        .chain(folders.iter().map(|(f, d)| (f.clone(), d + 1, false)))
+                        .collect()
+                } else {
                     ui.label(RichText::new("The Notes folder is made with the first note").size(12.5).color(pal.dim));
-                    return;
-                }
-                let rows = std::iter::once((lib.root.clone(), 0usize, true)).chain(folders.iter().map(|(f, d)| (f.clone(), d + 1, false)));
+                    vec![]
+                };
                 for (f, depth, is_root) in rows {
                     let name = if is_root {
                         "Notes".to_string()
@@ -378,7 +487,27 @@ impl App {
                         ui.indent(("sidebar-folder", &f), |ui| {
                             for (p, pv) in &listed {
                                 let date = when(pv.modified, now);
-                                let r = note_row(ui, pal, p, pv, &date, active.as_ref() == Some(p));
+                                let r = note_row(ui, pal, p, pv, &date, active.as_ref() == Some(p), tags_on(p), &reg);
+                                menu.attach(&r, p, false, &mut out);
+                            }
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+                heading(ui, pal, "Tags");
+                if tagged.is_empty() {
+                    ui.label(RichText::new("Right-click a note to tag it").size(12.5).color(pal.dim));
+                }
+                for (name, colour, notes) in &tagged {
+                    let selected = side.tag.as_ref() == Some(name);
+                    if tag_row(ui, pal, name, *colour, notes.len(), selected).clicked() {
+                        out.push(Side::ShowTag(name.clone()));
+                    }
+                    if selected {
+                        ui.indent(("sidebar-tag", name), |ui| {
+                            for (p, pv) in notes {
+                                let date = when(pv.modified, now);
+                                let r = note_row(ui, pal, p, pv, &date, active.as_ref() == Some(p), tags_on(p), &reg);
                                 menu.attach(&r, p, false, &mut out);
                             }
                         });
@@ -535,6 +664,18 @@ impl App {
                 self.side.dialog = None;
                 self.relocate(&src, &dest, mode, true);
             }
+            Side::Tag(p, name, on) => {
+                let r = if on { self.lib.tags.add(&p, &name) } else { self.lib.tags.remove(&p, &name) };
+                if let Err(e) = r {
+                    let what = if on { "tagged" } else { "untagged" };
+                    let file = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.say(format!("{file} could not be {what}: {e}"));
+                }
+                self.side.stale = true;
+            }
+            Side::ShowTag(name) => {
+                self.side.tag = if self.side.tag.as_ref() == Some(&name) { None } else { Some(name) };
+            }
             Side::Cancel => self.side.dialog = None,
         }
     }
@@ -549,7 +690,7 @@ impl App {
     /// A note moved or copied into `dest` (library::relocate); its tab, Recent and Pinned follow a move.
     fn relocate(&mut self, src: &Path, dest: &Path, mode: Mode, outside: bool) {
         self.keep_notes(false, None);
-        match library::relocate(src, dest, mode, outside) {
+        match library::relocate(src, dest, mode, outside, &self.lib.tags) {
             Ok(new) => {
                 if mode == Mode::Move {
                     self.s.moved(src, &new);
@@ -623,11 +764,35 @@ pub fn folder_label(root: &Path, f: &Path) -> String {
     }
 }
 
-/// A note's right-click menu: Pin or Unpin, Rename (a note in the Notes folder), Move to a folder, Remove from Recent (in
+/// Every tag the notes have, in the known tags' order and then by name, each with the notes that have it (letters in either
+/// case are the same tag, shown in the known spelling).
+fn tagged(reg: &Registry, tags_of: &HashMap<PathBuf, Vec<String>>) -> Vec<(String, Vec<PathBuf>)> {
+    let mut by: Vec<(String, Vec<PathBuf>)> = vec![];
+    let mut notes: Vec<(&PathBuf, &Vec<String>)> = tags_of.iter().collect();
+    notes.sort_by(|a, b| a.0.cmp(b.0));
+    for (p, tags) in notes {
+        for t in tags {
+            let name = reg.find(t).map(|k| k.name.clone()).unwrap_or_else(|| t.clone());
+            match by.iter_mut().find(|(n, _)| n.to_lowercase() == name.to_lowercase()) {
+                Some((_, ps)) => ps.push(p.clone()),
+                None => by.push((name, vec![p.clone()])),
+            }
+        }
+    }
+    let rank = |n: &str| reg.tags.iter().position(|k| k.name.to_lowercase() == n.to_lowercase()).unwrap_or(usize::MAX);
+    by.sort_by(|a, b| rank(&a.0).cmp(&rank(&b.0)).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    by
+}
+
+/// A note's right-click menu: Pin or Unpin, Rename (a note in the Notes folder), Move to a folder, Tags, Remove from Recent (in
 /// Recent).
 struct RowMenu<'a> {
     lib: &'a Library,
     targets: &'a [(PathBuf, String)],
+    tags_of: &'a HashMap<PathBuf, Vec<String>>,
+    /// What Tags offers: the known tags and the others in use.
+    known: &'a [Tag],
+    pal: &'a Palette,
 }
 
 impl RowMenu<'_> {
@@ -656,6 +821,33 @@ impl RowMenu<'_> {
                         ui.close();
                     }
                 }
+            });
+            // ticking a tag keeps the menu open, so several can be set at once; Enter in the box adds a new one
+            let stay = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+            SubMenuButton::new("Tags").config(stay).ui(ui, |ui| {
+                let has: &[String] = self.tags_of.get(p).map(Vec::as_slice).unwrap_or(&[]);
+                for t in self.known {
+                    let mut on = has.iter().any(|n| n.to_lowercase() == t.name.to_lowercase());
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+                        dot(ui.painter(), self.pal, rect.center(), t.colour);
+                        if ui.checkbox(&mut on, &t.name).changed() {
+                            out.push(Side::Tag(p.to_path_buf(), t.name.clone(), on));
+                        }
+                    });
+                }
+                ui.separator();
+                let id = egui::Id::unique("notes-new-tag").with(p);
+                let mut typed: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+                let r = ui.add(TextEdit::singleline(&mut typed).hint_text("New tag").desired_width(170.0)).accessible_name("New tag");
+                let r = r.on_hover_text("Type a tag's name and press Enter");
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    if let Some(name) = yggdrasil_tags::clean(&typed) {
+                        out.push(Side::Tag(p.to_path_buf(), name, true));
+                    }
+                    typed.clear();
+                }
+                ui.data_mut(|d| d.insert_temp(id, typed));
             });
             if in_recent && ui.button("Remove from Recent").clicked() {
                 out.push(Side::Forget(p.to_path_buf()));

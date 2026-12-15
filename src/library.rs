@@ -8,6 +8,9 @@
 //! copied only by `relocate`, which takes its `<name>.assets` folder along and, for a file from outside the Notes folder, brings
 //! the local pictures it links to into that folder (the links in the moved or copied note rewritten, the original untouched on
 //! a copy).
+//!
+//! A note's tags (its `user.xdg.tags` attribute, or the shared fallback store on a disk without attributes: the
+//! `yggdrasil-tags` crate, which Minos uses too) follow it on every move, rename and copy made here.
 
 use crate::cache;
 use crate::files;
@@ -18,6 +21,7 @@ use std::fs;
 use std::io;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use yggdrasil_tags::Tags;
 
 const FILE: &str = "library.json";
 const VERSION: u32 = 1;
@@ -62,6 +66,8 @@ pub struct Library {
     pub root: PathBuf,
     dir: PathBuf,
     pub data: Data,
+    /// The files' tags, shared with Minos.
+    pub tags: Tags,
 }
 
 /// Move the file, or leave it and copy it.
@@ -82,9 +88,9 @@ pub struct Preview {
 
 impl Library {
     /// The list kept in `dir` (the tabs' state folder); a missing or broken one is an empty list.
-    pub fn load(dir: &Path, root: PathBuf) -> Library {
+    pub fn load(dir: &Path, root: PathBuf, tags: Tags) -> Library {
         let data = fs::read(dir.join(FILE)).ok().and_then(|b| serde_json::from_slice::<Data>(&b).ok()).unwrap_or_default();
-        Library { root, dir: dir.to_path_buf(), data }
+        Library { root, dir: dir.to_path_buf(), data, tags }
     }
 
     /// `~/Documents/Notes`.
@@ -253,7 +259,7 @@ impl Library {
         let new = if stem_of(path) == base { path.to_path_buf() } else { unique(dir, &base, &ext_of(path), Some(path)) };
         let unnamed = real(path);
         if new != path {
-            rename_with_assets(path, &new).map_err(|e| format!("Cannot name the note: {e}"))?;
+            rename_with_assets(path, &new, &self.tags).map_err(|e| format!("Cannot name the note: {e}"))?;
             self.renamed(path, &new);
         }
         let named = real(&new);
@@ -280,7 +286,7 @@ impl Library {
             return Err(format!("There is already a {file} here"));
         }
         let unnamed = real(path);
-        rename_with_assets(path, &new).map_err(|e| format!("Cannot rename: {e}"))?;
+        rename_with_assets(path, &new, &self.tags).map_err(|e| format!("Cannot rename: {e}"))?;
         self.data.unnamed.retain(|u| *u != unnamed);
         self.renamed(path, &new);
         self.save().map_err(|e| e.to_string())?;
@@ -465,41 +471,46 @@ pub fn assets_of(note: &Path) -> PathBuf {
     note.with_file_name(format!("{}.assets", stem_of(note)))
 }
 
-/// A rename, or across disks a copy and then the original removed.
-fn move_path(from: &Path, to: &Path) -> io::Result<()> {
+/// A rename, or across disks a copy and then the original removed. Tags follow either way: a rename keeps the attribute, a
+/// copy is given the original's tags, and entries in the fallback store move with the file. The file is moved by then, so a
+/// fallback store that cannot be written does not undo it.
+fn move_path(from: &Path, to: &Path, tags: &Tags) -> io::Result<()> {
     match fs::rename(from, to) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-            copy_path(from, to)?;
+            copy_path(from, to, tags)?;
             if from.is_dir() {
-                fs::remove_dir_all(from)
+                fs::remove_dir_all(from)?;
             } else {
-                fs::remove_file(from)
+                fs::remove_file(from)?;
             }
         }
-        r => r,
+        r => r?,
     }
+    let _ = tags.moved(from, to);
+    Ok(())
 }
 
-fn copy_path(from: &Path, to: &Path) -> io::Result<()> {
+/// A file or folder copied, with the tags of each file and folder in it.
+fn copy_path(from: &Path, to: &Path, tags: &Tags) -> io::Result<()> {
     if from.is_dir() {
         fs::create_dir(to)?;
         for e in fs::read_dir(from)? {
             let e = e?;
-            copy_path(&e.path(), &to.join(e.file_name()))?;
+            copy_path(&e.path(), &to.join(e.file_name()), tags)?;
         }
-        Ok(())
     } else {
-        fs::copy(from, to).map(|_| ())
+        fs::copy(from, to)?;
     }
+    tags.copy(from, to)
 }
 
 /// A note renamed in its folder, its assets folder with it, and the note's links into that folder rewritten.
-fn rename_with_assets(from: &Path, to: &Path) -> io::Result<()> {
+fn rename_with_assets(from: &Path, to: &Path, tags: &Tags) -> io::Result<()> {
     let links = pictures_of(from);
-    move_path(from, to)?;
+    move_path(from, to, tags)?;
     let assets = assets_of(from);
     if assets.is_dir() {
-        move_path(&assets, &assets_of(to))?;
+        move_path(&assets, &assets_of(to), tags)?;
     }
     rewrite(to, from, &links, false).map_err(io::Error::other)
 }
@@ -509,8 +520,8 @@ fn rename_with_assets(from: &Path, to: &Path) -> io::Result<()> {
 /// changed; and a local picture the note links to that would not be found from the new place (for a file from outside the
 /// Notes folder, `outside`: every local picture) is copied into the assets folder and its link rewritten. On a copy the original
 /// and its pictures are not touched; on a move only the note and its assets folder move (pictures elsewhere are copied, as
-/// other files may show them too).
-pub fn relocate(src: &Path, dest: &Path, mode: Mode, outside: bool) -> Result<PathBuf, String> {
+/// other files may show them too). The note's tags (and those of its assets) come along.
+pub fn relocate(src: &Path, dest: &Path, mode: Mode, outside: bool, tags: &Tags) -> Result<PathBuf, String> {
     let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if !src.is_file() {
         return Err(format!("{name} is no longer there"));
@@ -525,15 +536,15 @@ pub fn relocate(src: &Path, dest: &Path, mode: Mode, outside: bool) -> Result<Pa
     let assets = assets_of(src);
     match mode {
         Mode::Move => {
-            move_path(src, &target).map_err(failed)?;
+            move_path(src, &target, tags).map_err(failed)?;
             if assets.is_dir() {
-                move_path(&assets, &assets_of(&target)).map_err(failed)?;
+                move_path(&assets, &assets_of(&target), tags).map_err(failed)?;
             }
         }
         Mode::Copy => {
-            fs::copy(src, &target).map_err(failed)?;
+            copy_path(src, &target, tags).map_err(failed)?;
             if assets.is_dir() {
-                copy_path(&assets, &assets_of(&target)).map_err(failed)?;
+                copy_path(&assets, &assets_of(&target), tags).map_err(failed)?;
             }
         }
     }
@@ -747,7 +758,7 @@ mod tests {
 
     fn lib(d: &Scratch) -> Library {
         let store = d.store();
-        Library::load(store.dir(), d.0.join("Notes"))
+        Library::load(store.dir(), d.0.join("Notes"), Tags::at(d.0.join("tags")))
     }
 
     #[test]
@@ -865,6 +876,44 @@ mod tests {
         assert_eq!(Library::notes_in(&work), [work.join("a.md")]);
     }
 
+    /// A tagged note keeps its tags when it is moved, copied (the copy gets them too), renamed or named from its first line; so
+    /// does a picture in its assets folder. Both with the attribute and with the fallback store (forced, as on FAT).
+    #[test]
+    fn moves_copies_and_renames_keep_tags() {
+        for fallback in [false, true] {
+            let d = Scratch::new(if fallback { "lib-tags-fallback" } else { "lib-tags" });
+            let mut l = lib(&d);
+            if fallback {
+                l.tags = Tags::fallback_only(d.0.join("tags"));
+            }
+            let t = l.tags.clone();
+            let work = l.new_folder(&l.root, "Work").unwrap();
+            let p = l.new_note(None).unwrap();
+            std::fs::write(&p, "# Plan\n").unwrap();
+            t.set(&p, &["Red".into(), "Trip".into()]).unwrap();
+            let named = l.name_from(&p, "# Plan\n").unwrap().unwrap();
+            assert_eq!(t.get(&named).unwrap(), ["Red", "Trip"], "named from its first line");
+            std::fs::create_dir(assets_of(&named)).unwrap();
+            let pic = assets_of(&named).join("map.png");
+            std::fs::write(&pic, "png").unwrap();
+            t.set(&pic, &["Green".into()]).unwrap();
+
+            let renamed = l.rename(&named, "Holiday").unwrap();
+            assert_eq!(t.get(&renamed).unwrap(), ["Red", "Trip"], "renamed");
+            let moved = relocate(&renamed, &work, Mode::Move, false, &t).unwrap();
+            assert_eq!(t.get(&moved).unwrap(), ["Red", "Trip"], "moved");
+            assert_eq!(t.get(&assets_of(&moved).join("map.png")).unwrap(), ["Green"], "its picture too");
+            let copy = relocate(&moved, &l.root, Mode::Copy, false, &t).unwrap();
+            assert_eq!(t.get(&copy).unwrap(), ["Red", "Trip"], "the copy");
+            assert_eq!(t.get(&assets_of(&copy).join("map.png")).unwrap(), ["Green"]);
+            assert_eq!(t.get(&moved).unwrap(), ["Red", "Trip"], "and the original");
+            if fallback {
+                // the moved note and the copy, each with its picture: nothing left at the paths they had on the way
+                assert_eq!(t.fallback_files().len(), 4, "{:?}", t.fallback_files());
+            }
+        }
+    }
+
     #[test]
     fn picture_addresses_are_found() {
         let text = "![a](one.png) and ![b](<two words.png> \"t\")\n\n<img alt=x src=\"three.png\">\n\n`![no](code.png)`\n";
@@ -893,7 +942,7 @@ mod tests {
         assert_eq!(picture_files(&readme).len(), 4);
 
         let dest = l.root.join("Work");
-        let copy = relocate(&readme, &dest, Mode::Copy, true).unwrap();
+        let copy = relocate(&readme, &dest, Mode::Copy, true, &l.tags).unwrap();
         assert_eq!(copy, dest.join("README.md"));
         assert_eq!(std::fs::read_to_string(&readme).unwrap(), text, "the original is untouched");
         assert!(repo.join("docs/shot.png").is_file() && repo.join("README.assets/own.png").is_file());
@@ -913,7 +962,7 @@ mod tests {
         let other = l.root.join("Other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("README.md"), "another").unwrap();
-        let moved = relocate(&copy, &other, Mode::Move, false).unwrap();
+        let moved = relocate(&copy, &other, Mode::Move, false, &l.tags).unwrap();
         assert_eq!(moved, other.join("README 2.md"));
         assert!(!copy.exists() && !dest.join("README.assets").exists());
         assert!(other.join("README 2.assets/own.png").is_file());

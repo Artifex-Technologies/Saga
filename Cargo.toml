@@ -26,3 +26,5 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 pulldown-cmark = { version = "0.13.6", default-features = false }
 # the local time of the dates in the sidebar's lists (localtime_r, as agent-usage reads it)
 libc = "0.2"
+# the notes' tags (the user.xdg.tags attribute, the fallback store, colours and names), shared with Minos
+yggdrasil-tags = { path = "../tags" }

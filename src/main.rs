@@ -1223,7 +1223,7 @@ fn main() -> ExitCode {
         }
     };
     let s = Session::restore(store.load());
-    let lib = library::Library::load(store.dir(), library::Library::default_root());
+    let lib = library::Library::load(store.dir(), library::Library::default_root(), yggdrasil_tags::Tags::open());
     let side_open = lib.start_open(!files.is_empty());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1270,7 +1270,7 @@ mod tests {
 
     /// The sidebar's list in the test's folder, and its Notes folder there too (never the real home).
     fn notes_lib(d: &Scratch) -> library::Library {
-        library::Library::load(d.store().dir(), d.0.join("Notes"))
+        library::Library::load(d.store().dir(), d.0.join("Notes"), yggdrasil_tags::Tags::at(d.0.join("tags")))
     }
 
     /// Notes with three tabs, the find bar with its replace row, a file's notice and the Undo bar showing: every control there is.
@@ -1674,6 +1674,84 @@ mod tests {
         // the button and Ctrl+Shift+L hide it
         frame(&ctx, &mut app, vec![key(Key::L, Modifiers::COMMAND | Modifiers::SHIFT)]);
         assert!(!app.side.open && app.lib.data.open == Some(false));
+    }
+
+    /// Where a control is on the window, by its name (the centre of its AccessKit bounds).
+    fn place_of(out: &egui::FullOutput, starts: &str) -> egui::Pos2 {
+        let update = out.platform_output.accesskit_update.as_ref().unwrap();
+        let (_, n) =
+            update.nodes.iter().find(|(_, n)| n.label().is_some_and(|l| l.starts_with(starts))).unwrap_or_else(|| panic!("no {starts}"));
+        let b = n.bounds().unwrap();
+        egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+    }
+
+    /// Tags from the sidebar: a note's right-click has Tags with a checkmark for each tag and a box to type a new one (named for
+    /// screen readers); a tag set reads back from the file's `user.xdg.tags`; Tags lists the tags of the notes in the Notes folder
+    /// and Recent, a click lists the notes with it, and a note's row names its tags.
+    #[test]
+    fn notes_are_tagged_from_the_sidebar() {
+        let d = Scratch::new("tags-sidebar");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::apply(&ctx, true, None);
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+        let root = app.lib.root.clone();
+        let work = app.lib.new_folder(&root, "Work").unwrap();
+        let budget = work.join("Budget.md");
+        std::fs::write(&budget, "# Budget\n").unwrap();
+        let outside = d.0.join("todo.txt");
+        std::fs::write(&outside, "milk\n").unwrap();
+        let never_opened = d.0.join("elsewhere.md");
+        std::fs::write(&never_opened, "x").unwrap();
+        app.open(&outside);
+        app.side.open = true;
+
+        app.side_act(sidebar::Side::Tag(budget.clone(), "red".into(), true));
+        app.side_act(sidebar::Side::Tag(outside.clone(), "Red".into(), true));
+        app.side_act(sidebar::Side::Tag(outside.clone(), "Errands".into(), true));
+        app.lib.tags.add(&never_opened, "Red").unwrap();
+        assert_eq!(app.lib.tags.get(&budget).unwrap(), ["Red"], "in the known spelling");
+        if app.lib.tags.location(&budget).unwrap() == yggdrasil_tags::Where::Attribute {
+            assert_eq!(yggdrasil_tags::xattr::get(&budget, yggdrasil_tags::ATTR).unwrap().unwrap(), b"Red");
+        }
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let names: HashSet<String> = controls(&out).into_iter().filter_map(|(_, l)| l).collect();
+        // a file outside the Notes folder that was never opened here is not listed: no home-wide scan
+        assert!(names.contains("Tag Red, 2 notes") && names.contains("Tag Errands, 1 note"), "{names:?}");
+        assert!(names.iter().any(|n| n.starts_with("todo, ") && n.ends_with("tags: Red, Errands")), "{names:?}");
+
+        app.side_act(sidebar::Side::ShowTag("Red".into()));
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let names: HashSet<String> = controls(&out).into_iter().filter_map(|(_, l)| l).collect();
+        assert!(names.iter().any(|n| n.starts_with("Budget, ")), "the tag's notes listed: {names:?}");
+
+        // the right-click menu: Tags, its checkmarks and the box for a new tag
+        let at = place_of(&out, "todo, ");
+        let click =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at), click(true), click(false)]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let tags_at = place_of(&out, "Tags");
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(tags_at)]);
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let all = controls(&out);
+        let unnamed: Vec<_> = all.iter().filter(|(_, l)| l.is_none()).collect();
+        assert!(unnamed.is_empty(), "controls without a name: {unnamed:?}");
+        let names: HashSet<String> = all.into_iter().filter_map(|(_, l)| l).collect();
+        for want in ["Tags", "New tag", "Red", "Orange", "Grey", "Errands"] {
+            assert!(names.contains(want), "{want} missing from {names:?}");
+        }
+
+        // untagged: off the list
+        app.side_act(sidebar::Side::Tag(outside.clone(), "errands".into(), false));
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let names: HashSet<String> = controls(&out).into_iter().filter_map(|(_, l)| l).collect();
+        assert!(!names.iter().any(|n| n.starts_with("Tag Errands")), "{names:?}");
+        assert_eq!(app.lib.tags.get(&outside).unwrap(), ["Red"]);
     }
 
     #[test]
