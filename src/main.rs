@@ -2,7 +2,8 @@
 //! file or not, named or untitled (cache.rs). Closing the window never asks to save: the tabs come back after closing, a
 //! restart, logging off and on, an update or a crash. Paste is always plain text (clean.rs). There is one window: starting
 //! Notes again, or opening a file with it, brings that window to the front with the file in a tab (instance.rs). Markdown
-//! files open formatted (page.rs, md.rs); Ctrl+E switches a tab between that page and its text.
+//! files open formatted (page.rs, md.rs); Ctrl+E switches a tab between that page and its text. The sidebar (sidebar.rs,
+//! library.rs) lists Pinned, Recent and the folders of `~/Documents/Notes`; notes in that folder are saved as they are typed.
 //!
 //! Light: nothing runs while nothing changes. The window is drawn on input only; the cache is written by a thread of its own
 //! half a second after the last change (and at least every two seconds while changes keep coming); besides that only the Undo
@@ -14,9 +15,11 @@ mod files;
 mod find;
 mod highlight;
 mod instance;
+mod library;
 mod md;
 mod page;
 mod session;
+mod sidebar;
 
 use cache::Store;
 use eframe::egui::{
@@ -73,6 +76,8 @@ enum Act {
     Back,
     /// The tab's file read again if another program changed it (F5).
     Reread,
+    /// The sidebar shown or hidden (Ctrl+Shift+L).
+    Sidebar,
 }
 
 /// Find (Ctrl+F) and replace (Ctrl+H), in the tab in front: a box at the top right of the text, as VS Code has it. Letters
@@ -148,6 +153,9 @@ impl Saver {
 
 struct App {
     s: Session,
+    /// Recent, the pins and the Notes folder (library.rs), and the sidebar that shows them.
+    lib: library::Library,
+    side: sidebar::Sidebar,
     saver: Saver,
     _instance: Option<instance::Guard>,
     /// Where the text (or the formatted page) was drawn last frame: Find's box sits at its top right.
@@ -179,7 +187,7 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context, store: Store, s: Session, first: Option<instance::First>) -> App {
+    fn new(ctx: &egui::Context, store: Store, s: Session, lib: library::Library, first: Option<instance::First>) -> App {
         // Ctrl+plus and minus size the text, not the whole window
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let inbox: Arc<Mutex<Vec<Vec<PathBuf>>>> = Arc::default();
@@ -194,6 +202,8 @@ impl App {
             saver: Saver::start(store, ctx.clone()),
             seen_rev: s.rev(),
             s,
+            lib,
+            side: sidebar::Sidebar::new(false),
             _instance: instance,
             inbox,
             text_rect: egui::Rect::NOTHING,
@@ -235,8 +245,21 @@ impl App {
 
     fn open(&mut self, path: &Path) {
         match self.s.open(path) {
-            Ok(()) => self.focus_editor = true,
+            Ok(()) => {
+                self.focus_editor = true;
+                self.remember(path);
+            }
             Err(e) => self.say(e),
+        }
+    }
+
+    /// A file opened (or saved) here goes first in the sidebar's Recent.
+    fn remember(&mut self, path: &Path) {
+        if path.is_file() {
+            if let Err(e) = self.lib.opened(path, sidebar::now_secs()) {
+                self.say(format!("The sidebar's list could not be kept: {e}"));
+            }
+            self.side.stale = true;
         }
     }
 
@@ -244,7 +267,8 @@ impl App {
         let t = &self.s.tabs[i];
         match files::write(&path, &t.text, t.crlf, t.bom) {
             Ok(stamp) => {
-                self.s.saved(i, path, stamp);
+                self.s.saved(i, path.clone(), stamp);
+                self.remember(&path);
                 self.say("Saved");
             }
             Err(e) => self.say(e),
@@ -318,6 +342,7 @@ impl App {
                 (i.consume_key(cs, Key::S), Act::SaveAs),
                 (i.consume_key(cs, Key::T), Act::Reopen),
                 (i.consume_key(cs, Key::W), Act::CloseWindow),
+                (i.consume_key(cs, Key::L), Act::Sidebar),
                 (i.consume_key(ctrl | Modifiers::SHIFT, Key::Tab), Act::Cycle(false)),
                 (i.consume_key(Modifiers::SHIFT, Key::F3), Act::FindStep(false)),
                 (i.consume_key(cmd, Key::N) | i.consume_key(cmd, Key::T), Act::New),
@@ -358,6 +383,7 @@ impl App {
                 self.focus_editor = true;
             }
             Act::Close(t) => {
+                self.settle_tab(t);
                 self.s.close(t, now);
                 self.focus_editor = true;
             }
@@ -434,6 +460,13 @@ impl App {
                 }
             }
             Act::Reread => self.s.check_files(),
+            Act::Sidebar => {
+                self.side.open = !self.side.open;
+                self.side.stale = true;
+                if let Err(e) = self.lib.set_open(self.side.open) {
+                    self.say(format!("The sidebar's list could not be kept: {e}"));
+                }
+            }
         }
     }
 
@@ -525,6 +558,7 @@ impl App {
         let focused = ctx.input(|i| i.focused);
         if focused && !self.had_focus {
             self.s.check_files();
+            self.side.stale = true;
         }
         self.had_focus = focused;
         self.s.expire(now);
@@ -533,14 +567,22 @@ impl App {
         let mut acts = vec![];
         self.tab_strip(ui, &pal, &mut acts);
         self.menu_bar(ui, &pal, &mut acts);
-        self.notice_bar(ui, &pal, &mut acts);
         self.status_bar(ui, &pal);
+        // beside the text, under the menus: a tab's notice and the Undo bar stay over the text
+        let side = self.sidebar(ui, &pal);
+        self.notice_bar(ui, &pal, &mut acts);
         self.undo_bar(ui, &pal, &mut acts);
         if !acts.is_empty() {
             for a in acts {
                 self.act(&ctx, a, now);
             }
             // the bars above were drawn before the change
+            ctx.request_repaint();
+        }
+        if !side.is_empty() {
+            for a in side {
+                self.side_act(a);
+            }
             ctx.request_repaint();
         }
         self.find_hits();
@@ -551,6 +593,13 @@ impl App {
         if !acts.is_empty() {
             for a in acts {
                 self.act(&ctx, a, now);
+            }
+            ctx.request_repaint();
+        }
+        let answer = self.dialog(&ctx, &pal);
+        if !answer.is_empty() {
+            for a in answer {
+                self.side_act(a);
             }
             ctx.request_repaint();
         }
@@ -593,8 +642,12 @@ impl App {
         // the switch shows on Markdown tabs (and on any tab shown formatted), as plain text has no other look
         let switch = formatted || t.path.as_deref().is_some_and(page::is_markdown);
         let back = !self.back.is_empty();
+        let side_open = self.side.open;
         egui::Panel::top("menus").frame(Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(6, 3))).show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
+                if sidebar::toggle_button(ui, pal, side_open).clicked() {
+                    acts.push(Act::Sidebar);
+                }
                 ui.menu_button("File", |ui| {
                     item(ui, acts, "New tab", "Ctrl+N", Act::New);
                     item(ui, acts, "Open…", "Ctrl+O", Act::Open);
@@ -618,6 +671,10 @@ impl App {
                     item(ui, acts, "Zoom out", "Ctrl+Minus", Act::ZoomBy(1.0 / 1.1));
                     item(ui, acts, "Default zoom", "Ctrl+0", Act::ZoomReset);
                     ui.separator();
+                    let mut sb = side_open;
+                    if ui.checkbox(&mut sb, "Sidebar (Ctrl+Shift+L)").clicked() {
+                        acts.push(Act::Sidebar);
+                    }
                     let (mut w, mut m) = (wrap, mono);
                     if ui.checkbox(&mut w, "Word wrap (Alt+Z)").clicked() {
                         acts.push(Act::Wrap);
@@ -974,6 +1031,8 @@ impl App {
             let since = *self.pending_since.get_or_insert(now);
             let due = (self.last_change + WRITE_AFTER).min(since + WRITE_AT_LEAST);
             if now >= due {
+                // the notes in the Notes folder go to their files with the same beat
+                self.keep_notes(false, None);
                 self.saver.send(self.s.take_job());
                 self.pending_since = None;
             } else {
@@ -1016,6 +1075,7 @@ impl eframe::App for App {
 
     /// Closing the window never asks: the tabs are written as they are (a closed tab's Undo ends with the window).
     fn on_exit(&mut self) {
+        self.keep_notes(true, None);
         self.s.finish_close();
         if self.s.needs_write() {
             self.saver.send(self.s.take_job());
@@ -1163,6 +1223,8 @@ fn main() -> ExitCode {
         }
     };
     let s = Session::restore(store.load());
+    let lib = library::Library::load(store.dir(), library::Library::default_root());
+    let side_open = lib.start_open(!files.is_empty());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([920.0, 640.0])
@@ -1182,7 +1244,8 @@ fn main() -> ExitCode {
             // the formatted page: pictures from the file's folder, and its own fonts with real bold and italic
             egui_extras::install_image_loaders(&cc.egui_ctx);
             yggdrasil_ui::fonts::set_extra(&cc.egui_ctx, page::doc_fonts);
-            let mut app = App::new(&cc.egui_ctx, store, s, first);
+            let mut app = App::new(&cc.egui_ctx, store, s, lib, first);
+            app.side.open = side_open;
             for f in &files {
                 app.open(f);
             }
@@ -1205,6 +1268,11 @@ mod tests {
     use egui::accesskit::{Action, NodeId};
     use std::collections::HashSet;
 
+    /// The sidebar's list in the test's folder, and its Notes folder there too (never the real home).
+    fn notes_lib(d: &Scratch) -> library::Library {
+        library::Library::load(d.store().dir(), d.0.join("Notes"))
+    }
+
     /// Notes with three tabs, the find bar with its replace row, a file's notice and the Undo bar showing: every control there is.
     fn busy(d: &Scratch, ctx: &egui::Context) -> App {
         let store = d.store();
@@ -1221,7 +1289,8 @@ mod tests {
         s.activate(0);
         // the look the window has (theme::apply), as it is set at its first frame
         theme::apply(ctx, true, None);
-        let mut app = App::new(ctx, store, s, None);
+        let lib = notes_lib(d);
+        let mut app = App::new(ctx, store, s, lib, None);
         app.act(ctx, Act::Replace, Instant::now());
         app.find.as_mut().unwrap().query = "l".into();
         app
@@ -1248,7 +1317,7 @@ mod tests {
     fn keys_typed_faster_than_a_frame_act_in_the_order_they_came() {
         let d = Scratch::new("fast-keys");
         let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), None);
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
         frame(&ctx, &mut app, vec![]);
         let text = |t: &str| egui::Event::Text(t.into());
         // all of it in one frame's input, as when the keys come faster than the frames
@@ -1371,7 +1440,7 @@ mod tests {
         let mut s = Session::restore(d.store().load());
         s.open(&a).unwrap();
         theme::apply(&ctx, true, None);
-        let mut app = App::new(&ctx, d.store(), s, None);
+        let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
         assert!(app.s.tabs[0].formatted);
         app.act(&ctx, Act::Find, Instant::now());
         app.find.as_mut().unwrap().query = "plan".into();
@@ -1403,7 +1472,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut s = Session::restore(d.store().load());
         s.set_text(0, "Cat cat CAT dog".into());
-        let mut app = App::new(&ctx, d.store(), s, None);
+        let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
         frame(&ctx, &mut app, vec![key(Key::F, Modifiers::COMMAND)]);
         assert!(app.find.as_ref().is_some_and(|f| !f.replace), "Ctrl+F: the box without the Replace row");
         frame(&ctx, &mut app, vec![egui::Event::Text("cat".into())]);
@@ -1428,6 +1497,183 @@ mod tests {
         assert!(app.find.as_ref().unwrap().hits.is_empty());
         frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
         assert!(app.find.is_none(), "Esc closes the box");
+    }
+
+    /// New note in the sidebar: a real Markdown file in the Notes folder at once, written as it is typed (no Ctrl+S), named from
+    /// its first line once that line is done, and never renamed by itself after that.
+    #[test]
+    fn a_new_note_is_a_markdown_file_before_any_save_key_and_is_named_once() {
+        let d = Scratch::new("new-note");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+        app.side_act(sidebar::Side::NewNote);
+        let i = app.s.active;
+        let first = app.s.tabs[i].path.clone().unwrap();
+        assert!(first.is_file() && first.extension().unwrap() == "md", "{first:?}");
+        assert_eq!(first.parent(), Some(d.0.join("Notes").as_path()));
+        assert!(!app.s.tabs[i].formatted, "typed in its text");
+        assert_eq!(app.lib.data.recent[0].path, library::real(&first), "in Recent");
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![egui::Event::Text("Shopping list".into())]);
+        assert_eq!(app.s.tabs[i].text, "Shopping list");
+        // the beat the tabs are kept with (half a second after the last change)
+        app.keep_notes(false, None);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "Shopping list", "written without a save key");
+        assert!(!app.s.tabs[i].unsaved());
+        assert_eq!(app.s.tabs[i].path.as_deref(), Some(first.as_path()), "the first line is not done yet: not named");
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
+        );
+        frame(&ctx, &mut app, vec![egui::Event::Text("milk".into())]);
+        app.keep_notes(false, None);
+        let named = d.0.join("Notes/Shopping list.md");
+        assert_eq!(app.s.tabs[i].path.as_deref(), Some(named.as_path()));
+        assert!(!first.exists());
+        assert_eq!(std::fs::read_to_string(&named).unwrap(), "Shopping list\nmilk");
+        assert_eq!(app.lib.data.recent[0].path, library::real(&named), "Recent follows the name");
+        // a new first line: the name stays
+        app.s.set_text(i, "Groceries\nmilk".into());
+        app.keep_notes(false, None);
+        assert_eq!(app.s.tabs[i].path.as_deref(), Some(named.as_path()));
+        assert_eq!(std::fs::read_to_string(&named).unwrap(), "Groceries\nmilk");
+        // a note left before its first line is done is named when its tab is no longer in front
+        app.side_act(sidebar::Side::NewNote);
+        let j = app.s.active;
+        app.s.set_text(j, "Plans".into());
+        app.act(&ctx, Act::Activate(i), Instant::now());
+        app.keep_notes(false, None);
+        assert_eq!(app.s.tabs[j].path.as_deref(), Some(d.0.join("Notes/Plans.md").as_path()));
+        // one closed without a word in it goes again
+        app.side_act(sidebar::Side::NewNote);
+        let empty = app.s.tabs[app.s.active].path.clone().unwrap();
+        app.act(&ctx, Act::Close(app.s.active), Instant::now());
+        assert!(!empty.exists());
+        // a file outside the Notes folder keeps Ctrl+S
+        let outside = d.0.join("todo.txt");
+        std::fs::write(&outside, "a").unwrap();
+        app.open(&outside);
+        let k = app.s.active;
+        app.s.set_text(k, "b".into());
+        app.keep_notes(true, None);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "a");
+        assert!(app.s.tabs[k].unsaved());
+    }
+
+    /// A note from outside the Notes folder is moved only after the question, which names where it lives; Cancel leaves it,
+    /// Copy instead leaves the original as it was, Move takes it (its tab follows). Inside the Notes folder a move is plain.
+    #[test]
+    fn moving_a_note_from_outside_asks_and_copy_leaves_the_original() {
+        let d = Scratch::new("move-outside");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::apply(&ctx, true, None);
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+        let work = app.lib.new_folder(&app.lib.root.clone(), "Work").unwrap();
+        let elsewhere = d.0.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let src = elsewhere.join("plan.md");
+        std::fs::write(&src, "# Plan\n").unwrap();
+        app.open(&src);
+
+        app.side_act(sidebar::Side::Move(src.clone(), work.clone()));
+        assert!(matches!(&app.side.dialog, Some(sidebar::Dialog::Outside { src: s, .. }) if *s == src), "it asks first");
+        assert!(src.is_file() && !work.join("plan.md").exists(), "nothing moved before the answer");
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let names: HashSet<String> = controls(&out).into_iter().filter_map(|(_, l)| l).collect();
+        for want in ["Move", "Copy instead", "Cancel"] {
+            assert!(names.contains(want), "{want} missing from {names:?}");
+        }
+        let said = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.value().or(n.label()).map(str::to_string));
+        assert!(said.into_iter().any(|t| t.contains(&elsewhere.display().to_string())), "the question says where it lives");
+
+        app.side_act(sidebar::Side::Cancel);
+        assert!(app.side.dialog.is_none() && src.is_file() && !work.join("plan.md").exists());
+
+        app.side_act(sidebar::Side::Move(src.clone(), work.clone()));
+        app.side_act(sidebar::Side::Relocate(src.clone(), work.clone(), library::Mode::Copy));
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "# Plan\n", "Copy instead leaves the original");
+        assert_eq!(std::fs::read_to_string(work.join("plan.md")).unwrap(), "# Plan\n");
+        assert_eq!(app.s.tabs[app.s.active].path.as_deref(), Some(src.as_path()), "the tab stays on the original");
+
+        // Move: the file goes, its tab follows (numbered: the copy is there already)
+        app.side_act(sidebar::Side::Relocate(src.clone(), work.clone(), library::Mode::Move));
+        let moved = work.join("plan 2.md");
+        assert!(!src.exists() && moved.is_file());
+        assert_eq!(app.s.tabs[app.s.active].path.as_deref(), Some(moved.as_path()));
+        assert_eq!(app.lib.data.recent[0].path, library::real(&moved));
+
+        // inside the Notes folder: no question
+        let root = app.lib.root.clone();
+        app.side_act(sidebar::Side::Move(work.join("plan.md"), root.clone()));
+        assert!(app.side.dialog.is_none() && root.join("plan.md").is_file() && !work.join("plan.md").exists());
+    }
+
+    #[test]
+    fn clear_all_history_asks_first_and_touches_no_file() {
+        let d = Scratch::new("clear-history");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+        let f = d.0.join("a.txt");
+        std::fs::write(&f, "keep").unwrap();
+        app.open(&f);
+        app.side_act(sidebar::Side::AskClear);
+        assert_eq!(app.lib.data.recent.len(), 1, "nothing before the answer");
+        app.side_act(sidebar::Side::Clear);
+        assert!(app.lib.data.recent.is_empty() && app.side.dialog.is_none());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "keep");
+    }
+
+    /// The sidebar open with Pinned, Recent and folders, a folder's notes listed: every control in it has a name.
+    #[test]
+    fn every_sidebar_control_has_a_name() {
+        let d = Scratch::new("a11y-sidebar");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::apply(&ctx, true, None);
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+        let root = app.lib.root.clone();
+        let work = app.lib.new_folder(&root, "Work").unwrap();
+        std::fs::write(work.join("Budget.md"), "# Budget\nrent\n").unwrap();
+        let (a, b) = (d.0.join("todo.txt"), root.join("Ideas.md"));
+        std::fs::write(&a, "milk\n").unwrap();
+        std::fs::write(&b, "# Ideas\n").unwrap();
+        app.open(&a);
+        app.open(&b);
+        app.lib.pin(&a, true).unwrap();
+        app.side.open = true;
+        app.side_act(sidebar::Side::Select(work.clone()));
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let all = controls(&out);
+        let unnamed: Vec<_> = all.iter().filter(|(_, l)| l.is_none()).collect();
+        assert!(unnamed.is_empty(), "controls without a name: {unnamed:?}");
+        let names: HashSet<String> = all.into_iter().filter_map(|(_, l)| l).collect();
+        for want in ["Hide sidebar", "Search notes", "New note", "Clear all history", "New folder", "Folder Notes", "Folder Work"] {
+            assert!(names.contains(want), "{want} missing from {names:?}");
+        }
+        for note in ["todo, ", "Ideas, ", "Budget, "] {
+            assert!(names.iter().any(|n| n.starts_with(note)), "{note} missing from {names:?}");
+        }
+        // a search lists the notes that have the word, by name or text
+        app.side.query = "rent".into();
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let names: HashSet<String> = controls(&out).into_iter().filter_map(|(_, l)| l).collect();
+        assert!(names.contains("Clear search") && names.iter().any(|n| n.starts_with("Budget, ")), "{names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("todo, ")), "{names:?}");
+        // the button and Ctrl+Shift+L hide it
+        frame(&ctx, &mut app, vec![key(Key::L, Modifiers::COMMAND | Modifiers::SHIFT)]);
+        assert!(!app.side.open && app.lib.data.open == Some(false));
     }
 
     #[test]

@@ -34,6 +34,7 @@ desktop, in the system font.
   current one in the accent colour. Every button has a name for screen readers and a tooltip with its key, and Tab reaches
   each of them.
 - **Markdown.** Below.
+- **The sidebar.** Below.
 - **View.** Word wrap (Alt+Z), a monospace font, the text size (Ctrl+plus, Ctrl+minus, Ctrl+0, or Ctrl+wheel). The bar at the
   bottom shows the line and column, the characters (and how many are selected), the zoom, wrap, the line ends and the encoding.
 
@@ -65,6 +66,34 @@ view at a time.
   its own here, it asks first: Keep mine or Reload).
 
     yggdrasil-notes [FILE...]
+
+## The sidebar
+
+A pane at the left, as iPad's Notes has it, shown or hidden with the button at the left of the menu bar, View > Sidebar or
+**Ctrl+Shift+L**. Started as the app (the launcher, the dock) Notes opens with the sidebar as I left it (open the first time);
+started with a file (a double-click in Minos, `yggdrasil-notes FILE`) it opens as the plain editor with the sidebar closed.
+
+- **Search** at the top: the listed notes (Pinned, Recent and every note in the Notes folder) by file name or text.
+- **New note**: a real Markdown file at once, in the folder chosen below (else `~/Documents/Notes`, made then if it is not
+  there). It opens in its source, is written to its file as I type (no Ctrl+S), and is named once from its first line when that
+  line is done (or I leave the tab): `Shopping list.md`, numbered if the name is taken. After that it is never renamed by
+  itself; right-click > Rename does it. A new note closed without a word in it goes again.
+- **Pinned**: notes pinned from their right-click menu, on top.
+- **Recent**: every file opened in Notes, wherever it lives, newest first, each with its name, when it was opened and its first
+  line. A file that no longer exists drops off. Right-click > Remove from Recent, and Clear all history (it asks first), change
+  only the list: no file is touched.
+- **Folders**: the real folders of `~/Documents/Notes` (the same ones Minos shows); a click lists a folder's notes under it, New
+  folder makes a real folder in it.
+- **Moving a note**: drag it onto a folder, or right-click > Move to. Inside the Notes folder it simply moves. A file from
+  anywhere else asks first, saying where it lives: Move, Copy instead (the original stays as it was) or Cancel. A note's
+  `Name.assets` folder (its pictures) moves or is copied with it; a file from outside also brings the local pictures it links
+  to into that folder, and the links in the moved or copied note are rewritten to them (on Copy the original is untouched).
+  The note's tab, Recent and Pinned follow a move.
+
+Notes in `~/Documents/Notes` are written to their files as I type, half a second after the last change (with the tabs' own
+beat), unless another program changed or removed the file meanwhile (the tab's bar asks then). Files anywhere else are saved
+with Ctrl+S as before. The list, the pins and whether the sidebar is open are kept in `library.json` beside the tabs (below);
+the lists are read from the disk only when something changed them, never every frame.
 
 ## Where the tabs are kept
 
@@ -125,6 +154,17 @@ another start knocks.
   matches; a link to another Markdown file opens it in a tab, Alt+Left comes back, and Ctrl+E shows the source.
 - `instance`: a second start hands its files to the first (the socket 0600), with no files it only brings the window up, and once
   the first is gone the next start is the first; only absolute paths are taken.
+- `library`: a deleted file drops off Recent (and Pinned) and stays off; Remove from Recent and Clear all history leave every
+  file as it was; a new note is a Markdown file at once, named once from its first line (numbered when taken, never again by
+  itself, and a rename never over another file); an empty new note goes when closed and no other file does; folders are real
+  folders, listed without hidden and `.assets` ones; the sidebar closed when started with a file, else as left; picture
+  addresses found in `![](...)` and `<img src>`; a README from outside copied in brings its assets folder and linked pictures
+  (links rewritten, the original and its pictures untouched), and a move inside the Notes folder that has to number the name
+  renames the assets folder and the links with it.
+- The sidebar: New note writes its text without a save key and names it once; a file outside the Notes folder still waits for
+  Ctrl+S; a move from outside asks (the question names where the file lives) and Cancel and Copy instead leave the original,
+  Move takes it and its tab follows; inside the Notes folder a move does not ask; Clear all history asks first; every sidebar
+  control has a name for screen readers; Search finds by text; Ctrl+Shift+L hides it and that is remembered.
 - The window: every control has a name for screen readers, Tab and Shift+Tab reach every control, and keys that come faster than
   the frames (Ctrl+T and typing) act in the order they came.
 
@@ -142,3 +182,5 @@ pasted nothing.
 - Files over 8 MB, files that are not UTF-8 text and files with NUL bytes are not opened; the status bar says why.
 - A copy offered only as HTML (no plain text with it) pastes nothing. Browsers and office programs always offer both.
 - When another start hands a file over, the window asks the desktop to come to the front; the desktop may only mark it instead.
+- A moved note's links to anything other than pictures (another file next to a README, say) are not rewritten; Search reads
+  every listed note once per change of the query, which is quick for a notebook but not meant for thousands of large files.

@@ -299,6 +299,21 @@ impl Session {
         self.touch();
     }
 
+    /// The file `old` was moved or renamed to `new` (from the sidebar): its tab follows it.
+    pub fn moved(&mut self, old: &Path, new: &Path) {
+        let old = crate::library::real(old);
+        let mut changed = false;
+        for t in &mut self.tabs {
+            if t.path.as_deref().is_some_and(|p| crate::library::real(p) == old) {
+                t.path = Some(new.to_path_buf());
+                changed = true;
+            }
+        }
+        if changed {
+            self.touch();
+        }
+    }
+
     pub fn set_font_size(&mut self, size: f32) {
         let size = size.clamp(FONT_MIN, FONT_MAX).round();
         if size != self.font_size {

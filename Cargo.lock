@@ -4395,6 +4395,7 @@ dependencies = [
  "eframe",
  "egui_extras",
  "image",
+ "libc",
  "pulldown-cmark",
  "serde",
  "serde_json",
