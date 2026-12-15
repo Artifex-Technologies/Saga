@@ -109,10 +109,20 @@ struct Builder {
     links: Vec<String>,
     image: Option<(String, String)>,
     slugs: HashMap<String, usize>,
+    /// Where in the text (bytes) the block being read at the top level began, and where each top-level block began.
+    root_start: usize,
+    starts: Vec<usize>,
 }
 
 /// The blocks of a Markdown text.
+#[cfg(test)]
 pub fn parse(text: &str) -> Vec<Block> {
+    parse_mapped(text).0
+}
+
+/// The blocks of a Markdown text, and where in the text (bytes) each top-level block begins, in order (both views keep the
+/// text and the page at the same block with these).
+pub fn parse_mapped(text: &str) -> (Vec<Block>, Vec<usize>) {
     let opts = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -127,11 +137,19 @@ pub fn parse(text: &str) -> Vec<Block> {
         links: vec![],
         image: None,
         slugs: HashMap::new(),
+        root_start: 0,
+        starts: vec![],
     };
-    for ev in Parser::new_ext(text, opts) {
+    for (ev, range) in Parser::new_ext(text, opts).into_offset_iter() {
+        if b.stack.len() == 1 {
+            b.root_start = range.start;
+        }
         b.event(ev);
     }
-    b.finish()
+    let blocks = b.finish();
+    let mut starts = b.starts;
+    starts.truncate(blocks.len());
+    (blocks, starts)
 }
 
 impl Builder {
@@ -359,9 +377,12 @@ impl Builder {
     }
 
     fn push_block(&mut self, b: Block) {
-        for f in self.stack.iter_mut().rev() {
+        for (depth, f) in self.stack.iter_mut().enumerate().rev() {
             if let Frame::Blocks { blocks, .. } = f {
                 blocks.push(b);
+                if depth == 0 {
+                    self.starts.push(self.root_start);
+                }
                 return;
             }
         }
@@ -406,7 +427,7 @@ impl Builder {
         s
     }
 
-    fn finish(mut self) -> Vec<Block> {
+    fn finish(&mut self) -> Vec<Block> {
         self.close_implicit();
         // anything left open (a broken table) is closed as far as it goes
         while self.stack.len() > 1 {
@@ -633,5 +654,14 @@ mod tests {
         assert_eq!(slug("What's new in 2.0?"), "whats-new-in-20");
         assert_eq!(slug("  Über  Café "), "über--café");
         assert_eq!(slug("snake_case and-dash"), "snake_case-and-dash");
+    }
+
+    #[test]
+    fn each_top_level_block_knows_where_it_starts() {
+        let text = "# One\n\npara\nmore\n\n- a\n- b\n\n---\n\n## Two\n\n```\ncode\n```\n";
+        let (b, starts) = parse_mapped(text);
+        assert_eq!(b.len(), 6);
+        let at: Vec<&str> = starts.iter().map(|&s| text[s..].lines().next().unwrap()).collect();
+        assert_eq!(at, ["# One", "para", "- a", "---", "## Two", "```"]);
     }
 }

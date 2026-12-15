@@ -1,6 +1,9 @@
 //! The tabs: their text, file, cursor and scroll, what closing one does, and what the cache (`cache.rs`) is given to write.
-//! Nothing here draws (main.rs does), so all of it is tested without a window.
+//! The window can be split into two tab groups side by side (`Split`): each tab belongs to the left or the right one, each group
+//! shows a tab of its own, and keys act on the group in front (the one last clicked). Closing the last tab of a group joins the
+//! two again. Nothing here draws (main.rs does), so all of it is tested without a window.
 
+pub use crate::cache::Split;
 use crate::cache::{Entry, Index, Job, Loaded, Stamp};
 use crate::files;
 use crate::page;
@@ -14,6 +17,9 @@ pub const FONT_MAX: f32 = 48.0;
 pub const UNDO_FOR: Duration = Duration::from_secs(5);
 /// An untitled tab is named after its first line, at most this long.
 const TITLE_CHARS: usize = 32;
+/// The divider between two tab groups stays between these shares of the width.
+pub const RATIO_MIN: f32 = 0.2;
+pub const RATIO_MAX: f32 = 0.8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
@@ -43,6 +49,10 @@ pub struct Tab {
     pub restore_view: bool,
     /// Shown formatted (Markdown) rather than as its text; Ctrl+E switches.
     pub formatted: bool,
+    /// Shown as both views, its text on the left and the formatted page on the right (Ctrl+Shift+E); never with `formatted`.
+    pub both: bool,
+    /// In the right-hand group of a split window.
+    pub right: bool,
     /// The text changed since it was last given to the cache.
     unwritten: bool,
 }
@@ -84,7 +94,10 @@ pub struct Closed {
 
 pub struct Session {
     pub tabs: Vec<Tab>,
+    /// The tab in front of the group in front: the one keys act on.
     pub active: usize,
+    /// Two tab groups side by side, and the tab the other group shows.
+    pub split: Option<Split>,
     pub closed: Option<Closed>,
     pub font_size: f32,
     pub wrap: bool,
@@ -105,6 +118,7 @@ impl Session {
         let mut s = Session {
             tabs: vec![],
             active: index.active,
+            split: None,
             closed: None,
             font_size: index.font_size.clamp(FONT_MIN, FONT_MAX),
             wrap: index.wrap,
@@ -126,7 +140,9 @@ impl Session {
             let formatted = e.formatted.unwrap_or_else(|| e.path.as_deref().is_some_and(page::is_markdown));
             s.tabs.push(Tab {
                 id: e.id,
-                formatted,
+                formatted: formatted && !e.both,
+                both: e.both,
+                right: e.right,
                 text,
                 path: e.path,
                 dirty: e.dirty,
@@ -144,8 +160,122 @@ impl Session {
             s.new_tab();
         }
         s.active = s.active.min(s.tabs.len() - 1);
+        s.restore_split(index.split);
         s.check_files();
         s
+    }
+
+    /// The split as the index kept it, if both groups still have a tab (a tab whose text was lost may have been the last of
+    /// one); else one group.
+    fn restore_split(&mut self, split: Option<Split>) {
+        let front = self.tabs[self.active].right;
+        let other = split.and_then(|sp| {
+            let kept = self.index_of(sp.other).filter(|&o| self.tabs[o].right != front);
+            kept.or_else(|| self.tabs.iter().position(|t| t.right != front))
+                .map(|o| Split { ratio: clamp_ratio(sp.ratio), other: self.tabs[o].id })
+        });
+        match other {
+            Some(sp) => self.split = Some(sp),
+            None => self.join(),
+        }
+    }
+
+    /// Where the tab with `id` is now.
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    /// The tab the group not in front shows, when the window is split.
+    pub fn other(&self) -> Option<usize> {
+        self.split.and_then(|sp| self.index_of(sp.other))
+    }
+
+    /// The tabs shown, the left one first: the one in front, or one per group.
+    pub fn shown(&self) -> Vec<usize> {
+        match self.other() {
+            Some(o) if self.tabs[self.active].right => vec![o, self.active],
+            Some(o) => vec![self.active, o],
+            None => vec![self.active],
+        }
+    }
+
+    /// The tab group `right` shows (the left one when the window is not split).
+    pub fn shown_in(&self, right: bool) -> Option<usize> {
+        if self.tabs[self.active].right == right {
+            Some(self.active)
+        } else {
+            self.other()
+        }
+    }
+
+    /// The tab of group `right` nearest to place `at`, other than `not`: the one after it first, else the one before.
+    fn nearest(&self, right: bool, at: usize, not: Option<usize>) -> Option<usize> {
+        let ok = |j: &usize| self.tabs[*j].right == right && Some(*j) != not;
+        (at..self.tabs.len()).find(ok).or_else(|| (0..at.min(self.tabs.len())).rev().find(ok))
+    }
+
+    /// One group again: every tab in it, in the order they had.
+    fn join(&mut self) {
+        self.split = None;
+        for t in &mut self.tabs {
+            t.right = false;
+        }
+    }
+
+    /// Tab `i` in front, its group the one in front (the group left keeps showing the tab it had in front).
+    fn bring(&mut self, i: usize) {
+        if let Some(sp) = &mut self.split {
+            if self.tabs[i].right != self.tabs[self.active].right {
+                sp.other = self.tabs[self.active].id;
+            }
+        }
+        self.active = i;
+    }
+
+    /// Tab `i` into the other group (right-click > Open to the side, a tab dragged to the right edge, Ctrl+\): a window not
+    /// split yet splits, the tab on the right and in front. The only tab of its group moves too, and the groups join; a window's
+    /// only tab has no side to go to.
+    pub fn send_aside(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let from = self.tabs[i].right;
+        let mates = self.tabs.iter().filter(|t| t.right == from).count();
+        if mates < 2 {
+            if self.split.is_some() {
+                self.join();
+                self.active = i;
+                self.touch();
+            }
+            return;
+        }
+        // the group left shows the tab it showed, or, if that was this one, its neighbour
+        let stay = match self.shown_in(from) {
+            Some(s) if s != i => s,
+            _ => match self.nearest(from, i + 1, Some(i)) {
+                Some(s) => s,
+                None => return,
+            },
+        };
+        self.tabs[i].right = !from;
+        let other = self.tabs[stay].id;
+        match &mut self.split {
+            Some(sp) => sp.other = other,
+            None => self.split = Some(Split { ratio: 0.5, other }),
+        }
+        self.active = i;
+        self.touch();
+    }
+
+    /// Where the divider between the groups is (the left group's share of the width).
+    pub fn set_ratio(&mut self, ratio: f32) {
+        let r = clamp_ratio(ratio);
+        if let Some(sp) = &mut self.split {
+            if (sp.ratio - r).abs() > 0.001 {
+                sp.ratio = r;
+                self.touch();
+            }
+        }
     }
 
     pub fn rev(&self) -> u64 {
@@ -162,16 +292,18 @@ impl Session {
         self.next_id - 1
     }
 
+    /// A new empty tab in the group in front.
     pub fn new_tab(&mut self) {
         let id = self.take_id();
+        let right = self.split.is_some() && self.tabs.get(self.active).is_some_and(|t| t.right);
         // written at once, empty, so an empty tab comes back too
-        self.tabs.push(Tab { id, unwritten: true, ..Tab::default() });
+        self.tabs.push(Tab { id, right, unwritten: true, ..Tab::default() });
         self.active = self.tabs.len() - 1;
         self.touch();
     }
 
-    /// `path` in a tab: the tab that already has it comes to the front, else a new tab (in place of an empty untitled one in
-    /// front, as Notepad does). A file that is not there yet opens empty and is made when the tab is saved.
+    /// `path` in a tab: the tab that already has it comes to the front, else a new tab in the group in front (in place of an empty
+    /// untitled one in front, as Notepad does). A file that is not there yet opens empty and is made when the tab is saved.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
         if path.to_str().is_none() {
             return Err(format!("{}: Notes cannot keep a file name that is not UTF-8", path.display()));
@@ -188,6 +320,7 @@ impl Session {
             (tab.text, tab.crlf, tab.bom, tab.stamp) = (r.text, r.crlf, r.bom, r.stamp);
         }
         tab.id = self.take_id();
+        tab.right = self.tabs[self.active].right;
         if self.tabs[self.active].blank() {
             let old = std::mem::replace(&mut self.tabs[self.active], tab);
             self.gone.push(old.id);
@@ -199,39 +332,63 @@ impl Session {
         Ok(())
     }
 
+    /// Tab `i` in front; a tab of the other group brings that group in front.
     pub fn activate(&mut self, i: usize) {
         if i < self.tabs.len() && i != self.active {
-            self.active = i;
+            self.bring(i);
             self.touch();
         }
     }
 
-    /// The next tab (or the one before), round the end.
+    /// The next tab (or the one before) of the group in front, round the end.
     pub fn cycle(&mut self, forward: bool) {
-        let n = self.tabs.len();
-        self.activate(if forward { (self.active + 1) % n } else { (self.active + n - 1) % n });
+        let right = self.tabs[self.active].right;
+        let group: Vec<usize> = (0..self.tabs.len()).filter(|&j| self.tabs[j].right == right).collect();
+        let Some(at) = group.iter().position(|&j| j == self.active) else { return };
+        let n = group.len();
+        self.activate(group[if forward { (at + 1) % n } else { (at + n - 1) % n }]);
     }
 
     /// Closes tab `i`. One whose text would be lost (`Tab::unsaved`) can be brought back until `UNDO_FOR` has passed, and its
-    /// text stays in the cache until then; any other goes at once. Closing the last tab leaves an empty one.
+    /// text stays in the cache until then; any other goes at once. Closing the last tab leaves an empty one; closing the last tab
+    /// of a group joins the two groups.
     pub fn close(&mut self, i: usize, now: Instant) {
         if i >= self.tabs.len() {
             return;
         }
         self.finish_close();
+        let was_active = i == self.active;
         let tab = self.tabs.remove(i);
+        let (right, id) = (tab.right, tab.id);
         if tab.unsaved() {
             self.closed = Some(Closed { tab, at: i, until: now + UNDO_FOR });
         } else {
             self.gone.push(tab.id);
         }
         if self.tabs.is_empty() {
+            self.split = None;
             self.new_tab();
-        } else {
-            if self.active > i {
-                self.active -= 1;
+            self.touch();
+            return;
+        }
+        if self.active > i {
+            self.active -= 1;
+        }
+        match self.split {
+            Some(sp) if !self.tabs.iter().any(|t| t.right == right) => {
+                // the group's last tab: the other group, alone, fills the window
+                let shown = if was_active { self.index_of(sp.other) } else { Some(self.active) };
+                self.join();
+                self.active = shown.unwrap_or(0);
             }
-            self.active = self.active.min(self.tabs.len() - 1);
+            Some(_) if was_active => self.active = self.nearest(right, i, None).unwrap_or(0),
+            Some(sp) if sp.other == id => {
+                if let Some(n) = self.nearest(right, i, None) {
+                    let other = self.tabs[n].id;
+                    self.split = Some(Split { other, ..sp });
+                }
+            }
+            _ => self.active = self.active.min(self.tabs.len() - 1),
         }
         self.touch();
     }
@@ -245,9 +402,21 @@ impl Session {
             self.gone.push(b.id);
         }
         tab.restore_view = true;
+        // its group is gone (it was the last of it): it comes back in the group in front
+        if self.split.is_none() {
+            tab.right = false;
+        } else if !self.tabs.iter().any(|t| t.right == tab.right) {
+            tab.right = self.tabs[self.active].right;
+        }
         let at = at.min(self.tabs.len());
+        if !self.tabs.is_empty() && self.active >= at {
+            self.active += 1;
+        }
         self.tabs.insert(at, tab);
-        self.active = at;
+        if self.tabs.len() == 1 {
+            self.active = 0;
+        }
+        self.bring(at);
         self.touch();
         true
     }
@@ -327,11 +496,22 @@ impl Session {
         self.touch();
     }
 
-    /// Tab `i` formatted or as its text (Ctrl+E). Back in the text, the editor takes its cursor and scroll again.
+    /// Tab `i` formatted or as its text (Ctrl+E); from both views, the formatted page. Back in the text, the editor takes its
+    /// cursor and scroll again.
     pub fn toggle_formatted(&mut self, i: usize) {
         let t = &mut self.tabs[i];
-        t.formatted = !t.formatted;
+        t.formatted = t.both || !t.formatted;
+        t.both = false;
         t.restore_view = !t.formatted;
+        self.touch();
+    }
+
+    /// Tab `i` as both views, text and page side by side (Ctrl+Shift+E), or back to its text alone.
+    pub fn toggle_both(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        t.both = !t.both;
+        t.formatted = false;
+        t.restore_view = true;
         self.touch();
     }
 
@@ -434,6 +614,8 @@ impl Session {
                     crlf: t.crlf,
                     bom: t.bom,
                     formatted: Some(t.formatted),
+                    right: t.right,
+                    both: t.both,
                 })
                 .collect(),
             active: self.active,
@@ -441,8 +623,17 @@ impl Session {
             font_size: self.font_size,
             wrap: self.wrap,
             mono: self.mono,
+            split: self.split,
             ..Index::default()
         }
+    }
+}
+
+fn clamp_ratio(r: f32) -> f32 {
+    if r.is_finite() {
+        r.clamp(RATIO_MIN, RATIO_MAX)
+    } else {
+        0.5
     }
 }
 
@@ -623,5 +814,130 @@ mod tests {
         s.activate(1);
         s.open(&d.0.join("new.txt")).unwrap();
         assert_eq!((s.tabs.len(), s.tabs[1].title().as_str(), s.tabs[1].text.as_str()), (2, "new.txt", ""));
+    }
+
+    fn texts(s: &Session, right: bool) -> Vec<&str> {
+        s.tabs.iter().filter(|t| t.right == right).map(|t| t.text.as_str()).collect()
+    }
+
+    fn three(store: &Store) -> Session {
+        let mut s = fresh(store);
+        for (n, text) in ["one", "two", "three"].into_iter().enumerate() {
+            if n > 0 {
+                s.new_tab();
+            }
+            type_into(&mut s, text, [0, 0]);
+        }
+        s
+    }
+
+    /// Open to the side: two groups, each with a tab in front; keys act on the group in front; a new tab goes there; closing
+    /// the last tab of a side joins the two again.
+    #[test]
+    fn open_to_the_side_makes_two_groups_and_the_last_tab_of_a_side_joins_them() {
+        let d = Scratch::new("split");
+        let store = d.store();
+        let mut s = three(&store);
+        s.activate(0);
+        // a window's only tab has nowhere to go
+        let mut alone = fresh(&Scratch::new("split-alone").store());
+        alone.send_aside(0);
+        assert!(alone.split.is_none() && !alone.tabs[0].right);
+
+        s.send_aside(1);
+        assert_eq!((texts(&s, false), texts(&s, true)), (vec!["one", "three"], vec!["two"]));
+        assert_eq!(s.active, 1, "the tab moved is in front");
+        assert_eq!(s.shown(), [0, 1], "the left group shows the tab it had in front");
+        // a new tab joins the group in front; Ctrl+Tab goes round that group only
+        s.new_tab();
+        assert!(s.tabs[3].right && s.active == 3);
+        s.cycle(true);
+        assert_eq!(s.active, 1);
+        s.cycle(true);
+        assert_eq!(s.active, 3);
+        // a click on the other group brings it in front; the right one keeps its tab
+        s.activate(2);
+        assert_eq!(s.shown(), [2, 3]);
+        assert_eq!(s.shown_in(true), Some(3));
+        s.set_ratio(0.95);
+        assert_eq!(s.split.unwrap().ratio, RATIO_MAX);
+        // closing the right group's tab in front shows its neighbour there; its last tab joins the groups
+        s.close(3, Instant::now());
+        assert_eq!(s.shown(), [2, 1]);
+        s.close(1, Instant::now());
+        assert!(s.split.is_none() && s.tabs.iter().all(|t| !t.right));
+        assert_eq!(s.tabs[s.active].text, "three", "the left group's tab in front stays in front");
+        // Undo brings the tab back into the group there is
+        assert!(s.undo_close());
+        assert!(s.split.is_none() && !s.tabs[1].right && s.active == 1);
+        // the only tab of a group moved across joins the groups too
+        s.send_aside(1);
+        assert!(s.split.is_some());
+        s.send_aside(1);
+        assert!(s.split.is_none() && s.tabs.iter().all(|t| !t.right));
+    }
+
+    /// The split comes back after a restart: which tabs on which side, the tab each side shows, the one in front, the divider.
+    #[test]
+    fn the_split_survives_a_restart() {
+        let d = Scratch::new("split-restart");
+        let store = d.store();
+        let mut s = three(&store);
+        s.send_aside(0);
+        s.activate(1);
+        s.set_ratio(0.35);
+        s.toggle_both(2);
+        write(&mut s, &store);
+        let (shown, active) = (s.shown(), s.active);
+        drop(s);
+        let back = fresh(&store);
+        assert_eq!((texts(&back, false), texts(&back, true)), (vec!["two", "three"], vec!["one"]));
+        assert_eq!((back.shown(), back.active), (shown, active));
+        assert_eq!(back.split.unwrap().ratio, 0.35);
+        assert!(back.tabs[2].both && !back.tabs[2].formatted, "both views kept per tab");
+    }
+
+    /// An index written before tabs could sit side by side (no split, no sides, no both views) loads as one group, as it was.
+    #[test]
+    fn an_index_from_before_the_split_loads() {
+        let d = Scratch::new("old-index");
+        let store = d.store();
+        let old = r#"{"version":1,"tabs":[
+            {"id":1,"title":"a","path":null,"dirty":true,"cursor":[1,1],"scroll":[0.0,0.0],"stamp":null,"crlf":false,"bom":false,"formatted":true},
+            {"id":2,"title":"b","path":null,"dirty":true,"cursor":[0,0],"scroll":[0.0,0.0],"stamp":null,"crlf":false,"bom":false}
+        ],"active":1,"next_id":3,"font_size":16.0,"wrap":true,"mono":false}"#;
+        std::fs::write(store.dir().join("index.json"), old).unwrap();
+        std::fs::write(store.dir().join("tab-1.txt"), "# a").unwrap();
+        std::fs::write(store.dir().join("tab-2.txt"), "b").unwrap();
+        let s = fresh(&store);
+        assert_eq!(s.tabs.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["# a", "b"]);
+        assert!(s.split.is_none() && s.tabs.iter().all(|t| !t.right && !t.both));
+        assert!(s.tabs[0].formatted && s.active == 1 && s.font_size == 16.0);
+        // a split whose group lost every tab (their texts gone) is one group again
+        let d = Scratch::new("old-index-lost");
+        let store = d.store();
+        let mut s = three(&store);
+        s.send_aside(2);
+        write(&mut s, &store);
+        let lost = s.tabs[2].id;
+        std::fs::remove_file(store.dir().join(format!("tab-{lost}.txt"))).unwrap();
+        let back = fresh(&store);
+        assert!(back.split.is_none() && back.tabs.iter().all(|t| !t.right));
+    }
+
+    /// Ctrl+E flips the text and the page; both views is a mode of its own, and Ctrl+E from it shows the page.
+    #[test]
+    fn both_views_is_a_third_mode() {
+        let d = Scratch::new("both");
+        let mut s = fresh(&d.store());
+        s.toggle_both(0);
+        assert!(s.tabs[0].both && !s.tabs[0].formatted);
+        s.toggle_formatted(0);
+        assert!(!s.tabs[0].both && s.tabs[0].formatted);
+        s.toggle_formatted(0);
+        assert!(!s.tabs[0].both && !s.tabs[0].formatted);
+        s.toggle_both(0);
+        s.toggle_both(0);
+        assert!(!s.tabs[0].both && !s.tabs[0].formatted, "off again: the text");
     }
 }

@@ -53,6 +53,19 @@ pub struct Entry {
     pub bom: bool,
     /// A Markdown tab shown formatted (true) or as its source (false); none: by the file's name (`page::is_markdown`).
     pub formatted: Option<bool>,
+    /// The tab is in the right-hand group of a window split in two (`Index::split`).
+    pub right: bool,
+    /// A Markdown tab shown as both views: its text on the left, the formatted page on the right.
+    pub both: bool,
+}
+
+/// A window split into two tab groups side by side (tabs with `Entry::right` on the right).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Split {
+    /// The left group's share of the width (the divider's place).
+    pub ratio: f32,
+    /// The tab shown in the group not in front, by its id (indexes move as tabs open and close).
+    pub other: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,6 +78,8 @@ pub struct Index {
     pub font_size: f32,
     pub wrap: bool,
     pub mono: bool,
+    /// Two tab groups side by side; none (and in every index older than the split): one group.
+    pub split: Option<Split>,
 }
 
 impl Default for Index {
@@ -77,6 +92,7 @@ impl Default for Index {
             font_size: crate::session::DEFAULT_FONT_SIZE,
             wrap: true,
             mono: false,
+            split: None,
         }
     }
 }
@@ -276,14 +292,17 @@ pub mod tests {
                     crlf: true,
                     bom: false,
                     formatted: Some(false),
+                    right: false,
+                    both: true,
                 },
-                Entry { id: 7, title: "Shopping".into(), cursor: [2, 2], ..Entry::default() },
+                Entry { id: 7, title: "Shopping".into(), cursor: [2, 2], right: true, ..Entry::default() },
             ],
             active: 1,
             next_id: 9,
             font_size: 18.0,
             wrap: false,
             mono: true,
+            split: Some(Split { ratio: 0.4, other: 3 }),
             ..Index::default()
         };
         s.apply(&Job { texts: vec![(3, "a".into()), (7, "Shopping\neggs".into())], index: index.clone(), remove: vec![] }).unwrap();

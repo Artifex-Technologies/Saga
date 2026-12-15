@@ -12,6 +12,13 @@ desktop, in the system font.
 
 - **Tabs.** Ctrl+N or Ctrl+T opens one, Ctrl+W closes one, Ctrl+Tab and Ctrl+Shift+Tab (or Ctrl+PageDown and Ctrl+PageUp) move
   between them. An untitled tab is named after its first line; a dot beside a tab's name means its text is not in a file yet.
+- **Tabs side by side.** Drag a tab by its title to the right edge of the window (the right half lights up), right-click it >
+  Open to the side, or press Ctrl+\ (backslash): the window splits into two tab groups, each with its own tab bar and its own tab in
+  front, and a divider between them to drag (or, once Tab reaches it, to move with ← and →). A click anywhere in a group brings
+  it in front (an accent line under its tabs): the keys, Find, Ctrl+T, Ctrl+W and Ctrl+Tab act on that group. A tab dragged onto
+  the other group, or right-click > Move to the other side, moves there. Closing the last tab of a side joins the two again.
+  Which tabs are on which side, the tab each side shows and the divider come back with the tabs; an index from before the split
+  opens as one group, as it was.
 - **Closing a tab on purpose.** A tab whose text is nowhere else (untitled, with text in it) shows "Tab closed" with Undo for five
   seconds, then it is gone, also from the disk. Ctrl+Shift+T brings it back in that time. An empty tab, or a file's tab with
   nothing unsaved, closes at once.
@@ -48,8 +55,14 @@ A Markdown file (`.md`, `.markdown` and the like, or a `README` without an endin
 italic in the system font (with its real bold and italic faces), lists and task lists, tables, quotes and GitHub's alerts
 (`> [!NOTE]`), code blocks with a Copy button, footnotes, and pictures from the file's own folder. Every other file (`.txt`,
 logs) opens as plain text. **Ctrl+E**, or the Formatted / Source switch at the right of the menu bar, shows a tab's **source**
-(the text, to edit as any tab) and back; the choice is kept per tab with the rest of the tabs. There is never a second pane: one
-view at a time.
+(the text, to edit as any tab) and back; the choice is kept per tab with the rest of the tabs.
+
+**Both views** (the button next to the switch, View > Both views, or **Ctrl+Shift+E**) shows the source on the left and the
+formatted page on the right, in one tab. The page follows the text as I type. The two scroll together: whichever side I scroll
+(the wheel, the scroll bar, or the cursor moving as I type) leads, and the other keeps the same block at its top (a heading, a
+paragraph, a list, a code block), at the same share of that block's height. Ctrl+E from both views shows the page alone; the
+Source button or Ctrl+Shift+E again shows the source alone. Find works in the source there (its matches are marked on the page
+too). The mode is kept per tab.
 
 - Links to web pages open in the browser; links to other Markdown and text files open in a tab of their own (or bring their tab
   to the front), and Alt+Left, or Back, returns to the tab the link was in; `#anchors` scroll to their heading; links to
@@ -145,7 +158,11 @@ another start knocks.
 - `session`: three tabs (a saved file with edits, two untitled) restored exactly with their cursors, selections, scroll and the
   active tab; a closed tab with text comes back with Undo until its five seconds are up, then its file is removed; an empty or
   saved tab closes without Undo, and closing the last leaves an empty one; a file changed elsewhere shows Keep mine / Reload and
-  neither text is dropped; a file opened twice comes to the front instead.
+  neither text is dropped; a file opened twice comes to the front instead. Side by side: Open to the side makes two groups
+  (a window's only tab has nowhere to go), a new tab joins the group in front and Ctrl+Tab goes round that group only, the
+  other group keeps its tab when one is clicked, closing the tab a side shows shows its neighbour and closing a side's last tab
+  joins the groups (Undo brings it back into the group there is); the split, each side's tab, the divider and both views come
+  back after a restart; an index from before the split loads as one group, and a split whose group lost every tab is one group.
 - `clean`: CR LF, lone CR and the Unicode separators made newlines, control characters and a byte order mark dropped, letters,
   emoji and joiners kept; paste events cleaned and pictures dropped.
 - `files`: line ends and a byte order mark come back on save; a tagged note keeps its tags (and any other `user.` attribute)
@@ -156,10 +173,20 @@ another start knocks.
   going round the end, Replace and Replace All, the next match from the cursor, and "3 of 4" / "No results".
 - The find box: Ctrl+F opens it at the field, F3 and Shift+F3 go round the end, Ctrl+H opens the Replace row (Ctrl+F leaves it
   open), Ctrl+Alt+Enter replaces every match, Esc closes it; no control is about case.
-- `md`, `highlight`, `page`: the Markdown tree (headings and their anchors, lists, tables, alerts, HTML kept inert), the code
-  colours per language, where links go (anchors, web, other files, file:// addresses) and which files are Markdown.
+- `md`, `highlight`, `page`: the Markdown tree (headings and their anchors, lists, tables, alerts, HTML kept inert) and where
+  in the text each top-level block begins, the code colours per language, where links go (anchors, web, other files, file://
+  addresses) and which files are Markdown.
 - The Markdown view: a `.md` file opens formatted and a `.txt` as text, the choice kept with the tabs; Find counts the page's
   matches; a link to another Markdown file opens it in a tab, Alt+Left comes back, and Ctrl+E shows the source.
+- Both views: Ctrl+Shift+E on a long README shows both sides (Both views, Formatted and Source named); after scrolling the
+  text, then the page, then each again, both sides have the same heading at their top; typed text shows on the page at once;
+  Ctrl+E from both views shows the page, again the source.
+- Tabs side by side: a tab dragged by its title (pointer events, headless) to the right edge splits the window, the dragged tab
+  on the right and in front; every control of the split window is named (the divider too); the divider dragged moves; written
+  as on closing and started again, the same groups, tabs in front and divider. Right-click > Open to the side splits too; a
+  click in the other group's text brings it in front and Ctrl+T and Ctrl+W act there; the last tab of a side closed with its
+  button joins the groups. The new keys do only their own thing (Ctrl+Shift+E both views, Ctrl+E the page, Ctrl+\ to the side;
+  Ctrl+Shift+E does nothing on a text file), and no key is listed twice in the keys doc.
 - `instance`: a second start hands its files to the first (the socket 0600), with no files it only brings the window up, and once
   the first is gone the next start is the first; only absolute paths are taken.
 - `library`: a deleted file drops off Recent (and Pinned) and stays off; Remove from Recent and Clear all history leave every
@@ -194,6 +221,9 @@ pasted nothing.
   there; the source finds it.
 - Files over 8 MB, files that are not UTF-8 text and files with NUL bytes are not opened; the status bar says why.
 - A copy offered only as HTML (no plain text with it) pastes nothing. Browsers and office programs always offer both.
+- Side by side: a tab is in one group at a time (no tab shown in both groups at once); the bar of a file changed elsewhere and
+  the status bar speak for the tab in front only. Both views keep the sides together block by block, so inside one very long
+  block (a huge code block or table) the two can drift a little until the next block.
 - When another start hands a file over, the window asks the desktop to come to the front; the desktop may only mark it instead.
 - A moved note's links to anything other than pictures (another file next to a README, say) are not rewritten; Search reads
   every listed note once per change of the query, which is quick for a notebook but not meant for thousands of large files.

@@ -162,6 +162,11 @@ struct Page<'a> {
     find: &'a str,
     current: usize,
     hits: &'a mut Vec<Rect>,
+    /// how deep in `blocks` the drawing is (1: the page's own blocks), the scroll content's top, and where each of the page's
+    /// own blocks was drawn from that top
+    nest: usize,
+    origin: f32,
+    tops: &'a mut Vec<f32>,
 }
 
 impl Page<'_> {
@@ -199,23 +204,28 @@ pub struct Look<'a> {
     pub jump: bool,
 }
 
-/// What a frame of the page gave back: a link clicked, a code block copied, and where each of Find's matches was drawn.
+/// What a frame of the page gave back: a link clicked, a code block copied, where each of Find's matches was drawn, where each
+/// of the page's own (top-level) blocks begins from the top of the page, how far the page is scrolled, and how tall it is.
 #[derive(Default)]
 pub struct Out {
     pub clicked: Option<String>,
     pub copied: bool,
     pub hits: Vec<Rect>,
+    pub tops: Vec<f32>,
+    pub offset: f32,
+    pub height: f32,
 }
 
-/// The page of `blocks`, centred and at most `MAX_WIDTH` wide, in a scroll area of its own per tab (`id`). The heading named
-/// by `anchor` is scrolled to.
-pub fn show(ui: &mut egui::Ui, id: u64, blocks_: &[Block], look: &Look, anchor: &mut Option<String>, top: bool) -> Out {
+/// The page of `blocks`, centred and at most `MAX_WIDTH` wide, in a scroll area of its own per tab (`id`), scrolled to
+/// `scroll_to` if given. The heading named by `anchor` is scrolled to.
+pub fn show(ui: &mut egui::Ui, id: u64, blocks_: &[Block], look: &Look, anchor: &mut Option<String>, scroll_to: Option<f32>) -> Out {
     let mut out = Out::default();
     let mut area = egui::ScrollArea::vertical().id_salt(("notes-page", id)).auto_shrink([false, false]);
-    if top {
-        area = area.vertical_scroll_offset(0.0);
+    if let Some(y) = scroll_to {
+        area = area.vertical_scroll_offset(y);
     }
-    area.show(ui, |ui| {
+    let shown = area.show(ui, |ui| {
+        let origin = ui.min_rect().top();
         let avail = ui.available_width();
         let width = (avail - 48.0).min(MAX_WIDTH * look.zoom).max(160.0);
         let pad = ((avail - width) / 2.0).max(0.0);
@@ -239,6 +249,9 @@ pub fn show(ui: &mut egui::Ui, id: u64, blocks_: &[Block], look: &Look, anchor: 
                     find: look.find,
                     current: look.current,
                     hits: &mut out.hits,
+                    nest: 0,
+                    origin,
+                    tops: &mut out.tops,
                 };
                 if blocks_.is_empty() {
                     ui.label(RichText::new("This file is empty.").color(look.pal.dim));
@@ -254,6 +267,8 @@ pub fn show(ui: &mut egui::Ui, id: u64, blocks_: &[Block], look: &Look, anchor: 
         });
         ui.add_space(60.0);
     });
+    out.offset = shown.state.clamped_offset().y;
+    out.height = shown.content_size.y;
     out
 }
 
@@ -263,12 +278,17 @@ fn find_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 fn blocks(ui: &mut egui::Ui, c: &mut Page, bs: &[Block]) {
+    c.nest += 1;
     for (i, b) in bs.iter().enumerate() {
         if i > 0 {
             ui.add_space(if matches!(b, Block::Heading { .. }) { c.size * 1.25 } else { c.size * 0.75 });
         }
+        if c.nest == 1 {
+            c.tops.push(ui.cursor().top() - c.origin);
+        }
         block(ui, c, b);
     }
+    c.nest -= 1;
 }
 
 fn block(ui: &mut egui::Ui, c: &mut Page, b: &Block) {

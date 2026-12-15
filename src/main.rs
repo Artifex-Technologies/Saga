@@ -2,8 +2,10 @@
 //! file or not, named or untitled (cache.rs). Closing the window never asks to save: the tabs come back after closing, a
 //! restart, logging off and on, an update or a crash. Paste is always plain text (clean.rs). There is one window: starting
 //! Notes again, or opening a file with it, brings that window to the front with the file in a tab (instance.rs). Markdown
-//! files open formatted (page.rs, md.rs); Ctrl+E switches a tab between that page and its text. The sidebar (sidebar.rs,
-//! library.rs) lists Pinned, Recent and the folders of `~/Documents/Notes`; notes in that folder are saved as they are typed.
+//! files open formatted (page.rs, md.rs); Ctrl+E switches a tab between that page and its text, and Ctrl+Shift+E shows both
+//! side by side, scrolling together. The sidebar (sidebar.rs, library.rs) lists Pinned, Recent and the folders of
+//! `~/Documents/Notes`; notes in that folder are saved as they are typed. A tab dragged to the window's right edge (or
+//! right-click > Open to the side, Ctrl+\) splits the window into two tab groups with a divider between them (session.rs).
 //!
 //! Light: nothing runs while nothing changes. The window is drawn on input only; the cache is written by a thread of its own
 //! half a second after the last change (and at least every two seconds while changes keep coming); besides that only the Undo
@@ -29,6 +31,7 @@ use eframe::egui::{
     TextEdit, ViewportCommand,
 };
 use session::{Notice, Session, DEFAULT_FONT_SIZE};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{mpsc, Arc, Mutex};
@@ -46,6 +49,10 @@ const WRITE_AT_LEAST: Duration = Duration::from_secs(2);
 const NOTE_FOR: Duration = Duration::from_secs(4);
 /// A tab's title in the strip, at most this long.
 const TAB_CHARS: usize = 22;
+/// The divider between two tab groups, this wide.
+const DIVIDER: f32 = 6.0;
+/// A tab dragged into this share of the text's width at its right edge opens to the side.
+const EDGE_SHARE: f32 = 0.3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {
@@ -78,6 +85,48 @@ enum Act {
     Reread,
     /// The sidebar shown or hidden (Ctrl+Shift+L).
     Sidebar,
+    /// A Markdown tab as both views, its text and its page side by side (Ctrl+Shift+E), or back to its text.
+    ToggleBoth,
+    /// The tab into the other tab group, splitting the window if it is not yet (Ctrl+\, right-click > Open to the side).
+    ToSide(usize),
+    /// The divider between the tab groups moved (the left group's share of the width).
+    Ratio(f32),
+}
+
+/// A tab being dragged by its title (its id): dropped at the window's right edge, or on the other group, it goes there.
+struct TabDrag(u64);
+
+/// A Markdown tab's page: the text's generation it was made from, its blocks, and where each top-level block begins in the
+/// text (in characters).
+struct Parsed {
+    id: u64,
+    generation: u64,
+    blocks: Vec<md::Block>,
+    marks: Vec<usize>,
+}
+
+/// Both views of a tab, as they were drawn last frame: where each top-level block begins on either side and how tall each side
+/// is (from the top of its scroll area), how far each was scrolled, and where the text is to be scrolled next frame (the page
+/// was scrolled). The side scrolled by hand leads; the other follows, block by block.
+#[derive(Default)]
+struct Twin {
+    text: Vec<f32>,
+    text_h: f32,
+    page: Vec<f32>,
+    page_h: f32,
+    text_off: f32,
+    page_off: f32,
+    text_to: Option<f32>,
+    synced: bool,
+}
+
+/// What the text box drew: how far it is scrolled, how tall its text is, and where each asked-for character's line is (all from
+/// the top of its scroll area).
+#[derive(Default)]
+struct Drawn {
+    offset: f32,
+    height: f32,
+    ys: Vec<f32>,
 }
 
 /// Find (Ctrl+F) and replace (Ctrl+H), in the tab in front: a box at the top right of the text, as VS Code has it. Letters
@@ -176,8 +225,10 @@ struct App {
     pending_since: Option<Instant>,
     /// Input held for the next frame (`split_input`).
     held: Vec<egui::Event>,
-    /// The formatted page of a tab: its id, the text's generation it was made from, and its blocks.
-    page: Option<(u64, u64, Vec<md::Block>)>,
+    /// The formatted pages of the tabs shown.
+    pages: Vec<Parsed>,
+    /// Both views of the tabs shown that way, by tab id.
+    twins: HashMap<u64, Twin>,
     /// The heading a link asked for, and until when the page keeps scrolling to it (pictures load a moment after the page and
     /// push it down).
     anchor: Option<String>,
@@ -219,7 +270,8 @@ impl App {
             last_change: Instant::now(),
             pending_since: None,
             held: Vec::new(),
-            page: None,
+            pages: Vec::new(),
+            twins: HashMap::new(),
             anchor: None,
             anchor_until: None,
             back: Vec::new(),
@@ -343,6 +395,7 @@ impl App {
                 (i.consume_key(cs, Key::T), Act::Reopen),
                 (i.consume_key(cs, Key::W), Act::CloseWindow),
                 (i.consume_key(cs, Key::L), Act::Sidebar),
+                (i.consume_key(cs, Key::E), Act::ToggleBoth),
                 (i.consume_key(ctrl | Modifiers::SHIFT, Key::Tab), Act::Cycle(false)),
                 (i.consume_key(Modifiers::SHIFT, Key::F3), Act::FindStep(false)),
                 (i.consume_key(cmd, Key::N) | i.consume_key(cmd, Key::T), Act::New),
@@ -359,6 +412,7 @@ impl App {
                 (i.consume_key(cmd, Key::Num0), Act::ZoomReset),
                 (i.consume_key(Modifiers::ALT, Key::Z), Act::Wrap),
                 (i.consume_key(cmd, Key::E), Act::ToggleView),
+                (i.consume_key(cmd, Key::Backslash), Act::ToSide(active)),
                 (can_go_back && i.consume_key(Modifiers::ALT, Key::ArrowLeft), Act::Back),
                 (i.consume_key(Modifiers::NONE, Key::F5), Act::Reread),
                 (find_open && i.consume_key(Modifiers::NONE, Key::Escape), Act::CloseFind),
@@ -443,14 +497,25 @@ impl App {
                     self.say(e);
                 }
             }
-            Act::ToggleView => {
-                self.s.toggle_formatted(i);
+            Act::ToggleView | Act::ToggleBoth => {
+                if a == Act::ToggleView {
+                    self.s.toggle_formatted(i);
+                } else if self.has_views(i) {
+                    self.s.toggle_both(i);
+                } else {
+                    return;
+                }
                 self.focus_editor = !self.s.tabs[i].formatted;
                 if let Some(f) = &mut self.find {
                     // the matches are counted again in the view now shown
                     (f.key, f.current, f.page_hits, f.jump) = (None, 0, 0, true);
                 }
             }
+            Act::ToSide(t) => {
+                self.s.send_aside(t);
+                self.focus_editor = true;
+            }
+            Act::Ratio(r) => self.s.set_ratio(r),
             Act::Back => {
                 while let Some(id) = self.back.pop() {
                     if let Some(t) = self.s.tabs.iter().position(|t| t.id == id) {
@@ -586,7 +651,13 @@ impl App {
             ctx.request_repaint();
         }
         self.find_hits();
-        self.editor(ui, &pal);
+        let acts = self.panes(ui, &pal);
+        if !acts.is_empty() {
+            for a in acts {
+                self.act(&ctx, a, now);
+            }
+            ctx.request_repaint();
+        }
         // Find's box over the text's top right corner, drawn after the text so it lies on top
         let mut acts = vec![];
         self.find_box(&ctx, &pal, &mut acts);
@@ -608,39 +679,73 @@ impl App {
         self.schedule(&ctx, now);
     }
 
+    /// The top strip: the tabs (when the window is split, each group has its own bar over its side, and the strip names the
+    /// tab in front), the window's drag area and its buttons.
     fn tab_strip(&self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
         let strip = Frame::new().fill(pal.strip).inner_margin(Margin { left: 8, right: 8, top: 5, bottom: 0 });
         egui::Panel::top("tabs").frame(strip).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let room = (ui.available_width() - chrome::controls_width() - 40.0).max(80.0);
-                ScrollArea::horizontal()
-                    .id_salt("tab-strip")
-                    .max_width(room)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for (i, t) in self.s.tabs.iter().enumerate() {
-                                tab_button(ui, pal, t, i == self.s.active, i, acts);
-                            }
-                            let plus = ui.add(Button::new(RichText::new("+").size(17.0)).frame(false));
-                            if plus.on_hover_text("New tab (Ctrl+T)").accessible_name("New tab").clicked() {
-                                acts.push(Act::New);
-                            }
-                        });
-                    });
+                if self.s.split.is_some() {
+                    let t = &self.s.tabs[self.s.active];
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(short(&t.title(), 60)).color(pal.dim));
+                } else {
+                    self.tab_row(ui, pal, None, room, acts);
+                }
                 chrome::drag_area(ui, ui.available_width() - chrome::controls_width());
                 chrome::window_controls(ui, pal);
             });
         });
     }
 
+    /// A row of tabs and the New tab button: every tab, or those of one group (`Some(true)`: the right one).
+    fn tab_row(&self, ui: &mut egui::Ui, pal: &Palette, group: Option<bool>, room: f32, acts: &mut Vec<Act>) {
+        let split = self.s.split.is_some();
+        let shown = group.and_then(|g| self.s.shown_in(g)).unwrap_or(self.s.active);
+        ScrollArea::horizontal()
+            .id_salt(("tab-strip", group))
+            .max_width(room)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let mine = |t: &session::Tab| group.is_none_or(|g| t.right == g);
+                    // a tab can go to the other side when its group keeps a tab, or the window is split already
+                    let mates = self.s.tabs.iter().filter(|t| mine(t)).count();
+                    let side = if split { Some("Move to the other side") } else { (mates > 1).then_some("Open to the side") };
+                    for (i, t) in self.s.tabs.iter().enumerate().filter(|(_, t)| mine(t)) {
+                        tab_button(ui, pal, t, i == shown, i, side, acts);
+                    }
+                    let plus = ui.add(Button::new(RichText::new("+").size(17.0)).frame(false));
+                    if plus.on_hover_text("New tab (Ctrl+T)").accessible_name("New tab").clicked() {
+                        // a new tab goes into the group in front: this one first
+                        if shown != self.s.active {
+                            acts.push(Act::Activate(shown));
+                        }
+                        acts.push(Act::New);
+                    }
+                });
+            });
+    }
+
+    /// A Markdown tab (or one shown formatted) has its views: formatted, source and both.
+    fn has_views(&self, i: usize) -> bool {
+        let t = &self.s.tabs[i];
+        t.formatted || t.both || t.path.as_deref().is_some_and(page::is_markdown)
+    }
+
     fn menu_bar(&self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
         let (active, wrap, mono, closed) = (self.s.active, self.s.wrap, self.s.mono, self.s.closed.is_some());
         let t = &self.s.tabs[active];
-        let formatted = t.formatted;
+        let (formatted, both) = (t.formatted, t.both);
         // the switch shows on Markdown tabs (and on any tab shown formatted), as plain text has no other look
-        let switch = formatted || t.path.as_deref().is_some_and(page::is_markdown);
+        let switch = self.has_views(active);
+        // to the side: when the tab's group keeps a tab, or the window is split already
+        let side = match self.s.split {
+            Some(_) => Some("Move to the other side"),
+            None => (self.s.tabs.len() > 1).then_some("Open to the side"),
+        };
         let back = !self.back.is_empty();
         let side_open = self.side.open;
         egui::Panel::top("menus").frame(Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(6, 3))).show(ui, |ui| {
@@ -686,6 +791,16 @@ impl App {
                     if ui.checkbox(&mut f, "Formatted Markdown (Ctrl+E)").clicked() {
                         acts.push(Act::ToggleView);
                     }
+                    if switch {
+                        let mut b = both;
+                        if ui.checkbox(&mut b, "Both views (Ctrl+Shift+E)").clicked() {
+                            acts.push(Act::ToggleBoth);
+                        }
+                    }
+                    if let Some(label) = side {
+                        ui.separator();
+                        item(ui, acts, label, "Ctrl+\\", Act::ToSide(active));
+                    }
                     if back {
                         ui.separator();
                         item(ui, acts, "Back", "Alt+Left", Act::Back);
@@ -696,15 +811,24 @@ impl App {
                         Frame::new().fill(pal.field).corner_radius(7).inner_margin(Margin::same(2)).show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             // right to left: Source first
-                            let src = ui.add(Button::selectable(!formatted, "Source"));
-                            if src.on_hover_text("The text itself, to read and edit (Ctrl+E switches)").clicked() && formatted {
-                                acts.push(Act::ToggleView);
+                            let src = ui.add(Button::selectable(!formatted && !both, "Source"));
+                            if src.on_hover_text("The text itself, to read and edit (Ctrl+E switches)").clicked() {
+                                if both {
+                                    acts.push(Act::ToggleBoth);
+                                } else if formatted {
+                                    acts.push(Act::ToggleView);
+                                }
                             }
                             let page = ui.add(Button::selectable(formatted, "Formatted"));
                             if page.on_hover_text("The page as it is meant to look (Ctrl+E switches)").clicked() && !formatted {
                                 acts.push(Act::ToggleView);
                             }
                         });
+                        // next to the switch: the text and the page side by side
+                        let r = ui.add(Button::selectable(both, "Both views"));
+                        if r.on_hover_text("The text and the page side by side, scrolling together (Ctrl+Shift+E)").clicked() {
+                            acts.push(Act::ToggleBoth);
+                        }
                     }
                     if back && ui.button("‹ Back").on_hover_text("The tab before the link (Alt+Left)").accessible_name("Back").clicked() {
                         acts.push(Act::Back);
@@ -876,22 +1000,184 @@ impl App {
         });
     }
 
-    fn editor(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+    /// The text area under the bars: the tab in front, or, when the window is split, each group's tab bar and tab with the
+    /// divider between them. A tab dragged to the right edge (or onto the other group) goes there; a click on the other group
+    /// brings it in front.
+    fn panes(&mut self, ui: &mut egui::Ui, pal: &Palette) -> Vec<Act> {
+        let ctx = ui.ctx().clone();
+        let mut acts = vec![];
+        let shown = self.s.shown();
+        let ids: Vec<u64> = shown.iter().map(|&i| self.s.tabs[i].id).collect();
+        self.pages.retain(|p| ids.contains(&p.id));
+        self.twins.retain(|id, _| ids.contains(id));
+        let area = ui.available_rect_before_wrap();
+        let mut rects = vec![];
+        if let [one] = shown[..] {
+            rects.push((one, area));
+            self.pane(ui, pal, one);
+        } else {
+            let ratio = self.s.split.map_or(0.5, |sp| sp.ratio);
+            let x = (area.left() + area.width() * ratio).round();
+            let sides = [
+                (shown[0], egui::Rect::from_min_max(area.min, egui::pos2(x - DIVIDER / 2.0, area.max.y))),
+                (shown[1], egui::Rect::from_min_max(egui::pos2(x + DIVIDER / 2.0, area.min.y), area.max)),
+            ];
+            // a press on the group not in front brings it in front (after it is drawn, so the press also does its own work)
+            let pressed = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
+            for (k, (i, rect)) in sides.into_iter().enumerate() {
+                let right = k == 1;
+                let front = i == self.s.active;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    let bar = Frame::new().fill(pal.strip).inner_margin(Margin { left: 6, right: 6, top: 4, bottom: 0 });
+                    let shown_bar = egui::Panel::top(("group-tabs", right)).frame(bar).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let room = ui.available_width();
+                            self.tab_row(ui, pal, Some(right), room, &mut acts);
+                        });
+                    });
+                    // the group in front is marked by an accent line under its tabs
+                    if front {
+                        let r = shown_bar.response.rect;
+                        ui.painter().hline(r.x_range(), r.bottom() - 1.0, egui::Stroke::new(2.0, pal.accent));
+                    }
+                    self.pane(ui, pal, i);
+                });
+                if !front && pressed.is_some_and(|p| rect.contains(p)) {
+                    acts.insert(0, Act::Activate(i));
+                }
+                rects.push((i, rect));
+            }
+            self.divider(ui, pal, area, x, &mut acts);
+        }
+        self.tab_drop(&ctx, pal, area, &rects, &mut acts);
+        ui.advance_cursor_after_rect(area);
+        acts
+    }
+
+    /// The divider between the groups: dragged, or moved with the arrow keys once it has the keyboard; named for screen readers.
+    fn divider(&self, ui: &mut egui::Ui, pal: &Palette, area: egui::Rect, x: f32, acts: &mut Vec<Act>) {
+        let ratio = self.s.split.map_or(0.5, |sp| sp.ratio);
+        let rect = egui::Rect::from_min_max(egui::pos2(x - DIVIDER / 2.0, area.top()), egui::pos2(x + DIVIDER / 2.0, area.bottom()));
+        let r = ui.interact(rect, egui::Id::unique("notes-divider"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        r.widget_info(|| egui::WidgetInfo::slider(true, (ratio * 100.0).round() as f64, "Divider between the tab groups"));
+        let lit = r.hovered() || r.dragged() || r.has_focus();
+        ui.painter().rect_filled(rect, 0.0, if lit { pal.accent } else { pal.border });
+        if r.dragged() {
+            if let Some(p) = r.interact_pointer_pos() {
+                acts.push(Act::Ratio((p.x - area.left()) / area.width().max(1.0)));
+            }
+        }
+        if r.has_focus() {
+            let step = ui.input(|i| f32::from(i.key_pressed(Key::ArrowRight)) - f32::from(i.key_pressed(Key::ArrowLeft)));
+            if step != 0.0 {
+                acts.push(Act::Ratio(ratio + step * 0.05));
+            }
+        }
+    }
+
+    /// A tab dragged over the text: at the right edge of a window not split (or over the other group of a split one) the side it
+    /// would go to is lit, and dropped there it goes.
+    fn tab_drop(&self, ctx: &egui::Context, pal: &Palette, area: egui::Rect, rects: &[(usize, egui::Rect)], acts: &mut Vec<Act>) {
+        let Some(drag) = egui::DragAndDrop::payload::<TabDrag>(ctx) else { return };
+        let Some(i) = self.s.index_of(drag.0) else { return };
+        let right = self.s.tabs[i].right;
+        let (zone, lit) = match rects {
+            [_] if self.s.tabs.len() > 1 => {
+                let edge = egui::Rect::from_min_max(egui::pos2(area.right() - area.width() * EDGE_SHARE, area.top()), area.max);
+                (edge, egui::Rect::from_min_max(egui::pos2(area.center().x, area.top()), area.max))
+            }
+            [(_, l), (_, r)] => {
+                let other = if right { *l } else { *r };
+                (other, other)
+            }
+            _ => return,
+        };
+        let Some(at) = ctx.input(|inp| inp.pointer.latest_pos()) else { return };
+        if !zone.contains(at) {
+            return;
+        }
+        let paint = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("notes-tab-drop")));
+        paint.rect_filled(lit, 6.0, pal.accent.gamma_multiply(0.18));
+        paint.rect_stroke(lit.shrink(1.0), 6.0, egui::Stroke::new(2.0, pal.accent), egui::StrokeKind::Inside);
+        if ctx.input(|inp| inp.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ctx);
+            acts.push(Act::ToSide(i));
+        }
+        ctx.request_repaint();
+    }
+
+    /// Tab `i` in the space left: its text, its page, or both views.
+    fn pane(&mut self, ui: &mut egui::Ui, pal: &Palette, i: usize) {
+        let front = i == self.s.active;
+        let t = &self.s.tabs[i];
+        if t.both {
+            self.both_views(ui, pal, i);
+        } else if t.formatted {
+            if front {
+                self.focus_editor = false;
+            }
+            self.page_view(ui, pal, i, None, front);
+        } else {
+            self.editor(ui, pal, i, None, &[]);
+        }
+    }
+
+    /// Both views of tab `i`: its text on the left, its page on the right, scrolling together. The side scrolled (by the wheel,
+    /// the scroll bar, or the cursor moving as you type) leads and the other follows: both keep the same top-level block (a
+    /// heading, a paragraph, a list) at the top, at the same share of its height. The page is made again as the text changes.
+    fn both_views(&mut self, ui: &mut egui::Ui, pal: &Palette, i: usize) {
+        let ctx = ui.ctx().clone();
+        let id = self.s.tabs[i].id;
+        self.parsed(i);
+        let marks = self.pages.iter().find(|p| p.id == id).map(|p| p.marks.clone()).unwrap_or_default();
+        let mut tw = self.twins.remove(&id).unwrap_or_default();
+        let area = ui.available_rect_before_wrap();
+        let mid = area.center().x.round();
+        let left = egui::Rect::from_min_max(area.min, egui::pos2(mid - 1.0, area.max.y));
+        let right = egui::Rect::from_min_max(egui::pos2(mid + 1.0, area.min.y), area.max);
+        let text_to = tw.text_to.take();
+        let drawn = ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| self.editor(ui, pal, i, text_to, &marks)).inner;
+        // the text moved by itself (not made to follow the page): the page follows, this frame
+        let led = text_to.is_none() && (drawn.offset - tw.text_off).abs() > 0.5;
+        let page_to = if (led || !tw.synced) && !tw.page.is_empty() {
+            tw.synced = true;
+            Some(twin_offset(&drawn.ys, drawn.height, &tw.page, tw.page_h, drawn.offset))
+        } else {
+            None
+        };
+        let shown = ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| self.page_view(ui, pal, i, page_to, false)).inner;
+        ui.painter().vline(mid, area.y_range(), egui::Stroke::new(1.0, pal.border));
+        // the page moved by itself: the text follows, next frame
+        if text_to.is_none() && page_to.is_none() && tw.synced && (shown.offset - tw.page_off).abs() > 0.5 {
+            tw.text_to = Some(twin_offset(&shown.tops, shown.height, &drawn.ys, drawn.height, shown.offset));
+            ctx.request_repaint();
+        }
+        if page_to.is_some() && !tw.synced {
+            ctx.request_repaint();
+        }
+        (tw.text, tw.text_h, tw.page, tw.page_h) = (drawn.ys, drawn.height, shown.tops, shown.height);
+        (tw.text_off, tw.page_off) = (drawn.offset, shown.offset);
+        if !tw.synced && !tw.page.is_empty() {
+            // the first frame drew the page without its places: the next one puts it where the text is
+            ctx.request_repaint();
+        }
+        ui.advance_cursor_after_rect(area);
+        self.twins.insert(id, tw);
+    }
+
+    /// Tab `i`'s text in the editor, scrolled to `scroll_to` if given. The tab in front takes the keyboard when asked, shows
+    /// Find's matches and places Find's box. Where the lines of the characters `marks` are is given back.
+    fn editor(&mut self, ui: &mut egui::Ui, pal: &Palette, i: usize, scroll_to: Option<f32>, marks: &[usize]) -> Drawn {
         let ctx = ui.ctx().clone();
         let font = FontId::new(self.s.font_size, if self.s.mono { FontFamily::Monospace } else { FontFamily::Proportional });
         let wrap = self.s.wrap;
-        let i = self.s.active;
-        if self.s.tabs[i].formatted {
-            self.focus_editor = false;
-            self.page_view(ui, pal);
-            return;
-        }
+        let front = i == self.s.active;
         let name = self.s.tabs[i].title();
         let tab = &mut self.s.tabs[i];
         let id = egui::Id::unique(("notes-editor", tab.id));
         let restore = std::mem::take(&mut tab.restore_view);
         let (hits, current, jump): (&[find::Match], usize, bool) = match &mut self.find {
-            Some(f) if f.key.as_ref().is_some_and(|k| k.0 == tab.id) => (&f.hits, f.current, std::mem::take(&mut f.jump)),
+            Some(f) if front && f.key.as_ref().is_some_and(|k| k.0 == tab.id) => (&f.hits, f.current, std::mem::take(&mut f.jump)),
             _ => (&[], 0, false),
         };
         let target = hits.get(current).filter(|_| jump).map(|m| m.chars.clone());
@@ -904,20 +1190,24 @@ impl App {
             state.cursor.set_char_range(Some(range));
             TextEdit::store_state(&ctx, id, state);
         }
-        if std::mem::take(&mut self.focus_editor) {
+        if front && std::mem::take(&mut self.focus_editor) {
             ctx.memory_mut(|m| m.request_focus(id));
         }
         let mut changed = false;
         let mut cursor = tab.cursor;
         let mut scroll = tab.scroll;
+        let mut drawn = Drawn::default();
         let shown = egui::CentralPanel::default().frame(Frame::new().fill(pal.field)).show(ui, |ui| {
             let size = ui.available_size();
             let area = if wrap { ScrollArea::vertical() } else { ScrollArea::both() };
             let mut area = area.id_salt(("notes-scroll", tab.id)).auto_shrink([false, false]);
-            if restore {
+            if let Some(y) = scroll_to {
+                area = area.vertical_scroll_offset(y);
+            } else if restore {
                 area = area.scroll_offset(vec2(tab.scroll[0], tab.scroll[1]));
             }
             let out = area.show(ui, |ui| {
+                let origin = ui.min_rect().top();
                 let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, width: f32| {
                     ui.fonts_mut(|f| {
                         f.layout_job(layout(buf.as_str(), &font, pal, if wrap { width } else { f32::INFINITY }, hits, current))
@@ -938,6 +1228,9 @@ impl App {
                     let at = edit.galley.pos_from_cursor(CCursor::new(r.start)).translate(edit.galley_pos.to_vec2());
                     ui.scroll_to_rect(at, Some(Align::Center));
                 }
+                let top = edit.galley_pos.y - origin;
+                drawn.ys = marks.iter().map(|&c| top + edit.galley.pos_from_cursor(CCursor::new(c)).top()).collect();
+                drawn.height = top + edit.galley.rect.height();
                 edit
             });
             let edit = out.inner;
@@ -947,28 +1240,45 @@ impl App {
                 cursor = [r.primary.index.0, r.secondary.index.0];
             }
             let offset = out.state.clamped_offset();
+            drawn.offset = offset.y;
             scroll = [offset.x, offset.y];
         });
-        self.text_rect = shown.response.rect;
+        if front {
+            self.text_rect = shown.response.rect;
+        }
         if changed {
             self.s.edited(i);
         }
         self.s.view(i, cursor, scroll);
+        drawn
     }
 
-    /// The formatted page of the tab in front (page.rs), made again from its text when the text changed. Its links are followed,
-    /// and Find's matches on it counted.
-    fn page_view(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        let ctx = ui.ctx().clone();
-        let t = &self.s.tabs[self.s.active];
+    /// Tab `i`'s page made again from its text when the text changed.
+    fn parsed(&mut self, i: usize) {
+        let t = &self.s.tabs[i];
         let (id, generation) = (t.id, t.generation);
-        if !matches!(&self.page, Some((pid, g, _)) if (*pid, *g) == (id, generation)) {
-            self.page = Some((id, generation, md::parse(&t.text)));
+        if self.pages.iter().any(|p| (p.id, p.generation) == (id, generation)) {
+            return;
         }
-        let blocks = self.page.as_ref().map(|p| p.2.as_slice()).unwrap_or_default();
+        let (blocks, starts) = md::parse_mapped(&t.text);
+        let marks = chars_at(&t.text, &starts);
+        self.pages.retain(|p| p.id != id);
+        self.pages.push(Parsed { id, generation, blocks, marks });
+    }
+
+    /// Tab `i`'s formatted page (page.rs), scrolled to `scroll_to` if given. On the tab in front (shown formatted, `find`) Find's
+    /// matches are counted and its box placed; a link clicked on any is followed from its tab.
+    fn page_view(&mut self, ui: &mut egui::Ui, pal: &Palette, i: usize, scroll_to: Option<f32>, find: bool) -> page::Out {
+        let ctx = ui.ctx().clone();
+        self.parsed(i);
+        let t = &self.s.tabs[i];
+        let (id, front) = (t.id, i == self.s.active);
+        let blocks = self.pages.iter().find(|p| p.id == id).map(|p| p.blocks.as_slice()).unwrap_or_default();
         let (query, current, jump) = match &mut self.find {
-            Some(f) => (f.query.clone(), f.current, std::mem::take(&mut f.jump)),
-            None => (String::new(), 0, false),
+            Some(f) if find => (f.query.clone(), f.current, std::mem::take(&mut f.jump)),
+            // both views: the text's matches are marked on the page too, none of them current
+            Some(f) if front => (f.query.clone(), usize::MAX, false),
+            _ => (String::new(), 0, false),
         };
         let look = page::Look {
             pal,
@@ -978,12 +1288,16 @@ impl App {
             current,
             jump,
         };
-        let anchor = &mut self.anchor;
-        let shown =
-            egui::CentralPanel::default().frame(Frame::new().fill(pal.bg)).show(ui, |ui| page::show(ui, id, blocks, &look, anchor, false));
-        self.text_rect = shown.response.rect;
+        let mut none = None;
+        let anchor = if front { &mut self.anchor } else { &mut none };
+        let shown = egui::CentralPanel::default()
+            .frame(Frame::new().fill(pal.bg))
+            .show(ui, |ui| page::show(ui, id, blocks, &look, anchor, scroll_to));
+        if find {
+            self.text_rect = shown.response.rect;
+        }
         let out = shown.inner;
-        if self.anchor.is_some() {
+        if front && self.anchor.is_some() {
             let now = Instant::now();
             let until = *self.anchor_until.get_or_insert(now + Duration::from_millis(1500));
             if now >= until || ctx.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO || i.pointer.any_pressed()) {
@@ -992,7 +1306,7 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
-        if let Some(f) = &mut self.find {
+        if let Some(f) = self.find.as_mut().filter(|_| find) {
             if f.page_hits != out.hits.len() {
                 // the bar above was drawn with last frame's count
                 f.page_hits = out.hits.len();
@@ -1005,10 +1319,13 @@ impl App {
         if out.copied {
             self.say("Copied");
         }
-        if let Some(url) = out.clicked {
-            self.follow(&url);
+        if let Some(url) = &out.clicked {
+            // followed from the tab it is on
+            self.s.activate(i);
+            self.follow(url);
             ctx.request_repaint();
         }
+        out
     }
 
     fn window_title(&mut self, ctx: &egui::Context) {
@@ -1109,8 +1426,42 @@ fn find_count(f: &FindBar, formatted: bool) -> usize {
     }
 }
 
-/// A tab in the strip: its title (the tab), a dot while its text is not saved to a file, and its close button.
-fn tab_button(ui: &mut egui::Ui, pal: &Palette, t: &session::Tab, active: bool, i: usize, acts: &mut Vec<Act>) {
+/// Where `y` on one side of both views is on the other: block `k` begins at `from[k]` on this side and at `to[k]` on that one,
+/// and between two blocks (and between the last and the end) the place is shared out evenly.
+fn twin_offset(from: &[f32], from_h: f32, to: &[f32], to_h: f32, y: f32) -> f32 {
+    let n = from.len().min(to.len());
+    let mut pts = vec![(0.0f32, 0.0f32)];
+    pts.extend(from[..n].iter().copied().zip(to[..n].iter().copied()));
+    let (lx, ly) = pts[pts.len() - 1];
+    pts.push((from_h.max(lx), to_h.max(ly)));
+    for w in pts.windows(2) {
+        let ((a0, b0), (a1, b1)) = (w[0], w[1]);
+        if y < a1 {
+            let t = if a1 - a0 > 0.5 { ((y - a0) / (a1 - a0)).clamp(0.0, 1.0) } else { 0.0 };
+            return b0 + t * (b1 - b0);
+        }
+    }
+    pts[pts.len() - 1].1
+}
+
+/// The characters at the byte offsets `bytes` (in order) of `text`.
+fn chars_at(text: &str, bytes: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let (mut chars, mut it) = (0, text.char_indices().peekable());
+    for &b in bytes {
+        while it.peek().is_some_and(|(at, _)| *at < b) {
+            it.next();
+            chars += 1;
+        }
+        out.push(chars);
+    }
+    out
+}
+
+/// A tab in the strip: its title (the tab; dragged to the window's right edge or onto the other group, it goes there), a dot
+/// while its text is not saved to a file, and its close button. Right-click: `side` (Open to the side, or Move to the other
+/// side) when the tab can go there, and Close.
+fn tab_button(ui: &mut egui::Ui, pal: &Palette, t: &session::Tab, active: bool, i: usize, side: Option<&str>, acts: &mut Vec<Act>) {
     let title = t.title();
     let fill = if active { pal.bg } else { pal.strip };
     let shape = Frame::new().fill(fill).corner_radius(CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 });
@@ -1119,13 +1470,27 @@ fn tab_button(ui: &mut egui::Ui, pal: &Palette, t: &session::Tab, active: bool, 
         let text = RichText::new(short(&title, TAB_CHARS)).color(if active { pal.text } else { pal.dim });
         let hover = t.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not saved to a file".into());
         let name = if t.unsaved() { format!("{title}, not saved") } else { title.clone() };
-        let r = ui.add(Button::selectable(active, text).frame(false)).on_hover_text(hover).accessible_name(name);
+        let button = Button::selectable(active, text).frame(false).sense(Sense::click_and_drag());
+        let r = ui.add(button).on_hover_text(hover).accessible_name(name);
+        r.dnd_set_drag_payload(TabDrag(t.id));
         if r.clicked() {
             acts.push(Act::Activate(i));
         }
         if r.middle_clicked() {
             acts.push(Act::Close(i));
         }
+        r.context_menu(|ui| {
+            if let Some(label) = side {
+                if ui.button(label).clicked() {
+                    acts.push(Act::ToSide(i));
+                    ui.close();
+                }
+            }
+            if ui.button("Close tab").clicked() {
+                acts.push(Act::Close(i));
+                ui.close();
+            }
+        });
         if t.unsaved() {
             let (dot, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 3.0, pal.accent);
@@ -1752,6 +2117,264 @@ mod tests {
         let names: HashSet<String> = controls(&out).into_iter().filter_map(|(_, l)| l).collect();
         assert!(!names.iter().any(|n| n.starts_with("Tag Errands")), "{names:?}");
         assert_eq!(app.lib.tags.get(&outside).unwrap(), ["Red"]);
+    }
+
+    fn press(at: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE }
+    }
+
+    fn names(out: &egui::FullOutput) -> HashSet<String> {
+        controls(out).into_iter().filter_map(|(_, l)| l).collect()
+    }
+
+    /// Notes with three untitled tabs ("one", "two", "three"), the first in front.
+    fn three_tabs(d: &Scratch, ctx: &egui::Context) -> App {
+        let mut s = Session::restore(d.store().load());
+        for (n, text) in ["one", "two", "three"].into_iter().enumerate() {
+            if n > 0 {
+                s.new_tab();
+            }
+            s.set_text(s.active, text.into());
+        }
+        s.activate(0);
+        theme::apply(ctx, true, None);
+        App::new(ctx, d.store(), s, notes_lib(d), None)
+    }
+
+    fn group_texts(app: &App, right: bool) -> Vec<&str> {
+        app.s.tabs.iter().filter(|t| t.right == right).map(|t| t.text.as_str()).collect()
+    }
+
+    /// A tab dragged by its title to the window's right edge: two tab groups, the dragged one on the right and in front, a
+    /// divider between them; the tabs written as on closing and read again (a restart): the same two groups and divider.
+    #[test]
+    fn a_tab_dragged_to_the_right_edge_splits_the_window_and_a_restart_keeps_it() {
+        let d = Scratch::new("drag-split");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = three_tabs(&d, &ctx);
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let tab = place_of(&out, "two");
+        let edge = egui::pos2(1270.0, 450.0);
+        let left = egui::PointerButton::Primary;
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(tab)]);
+        frame(&ctx, &mut app, vec![press(tab, left, true)]);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(tab + vec2(30.0, 40.0))]);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(egui::pos2(900.0, 450.0))]);
+        assert!(egui::DragAndDrop::has_payload_of_type::<TabDrag>(&ctx), "the tab is being dragged");
+        assert!(app.s.split.is_none(), "nothing happens before it is dropped");
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(edge)]);
+        frame(&ctx, &mut app, vec![press(edge, left, false)]);
+        assert!(app.s.split.is_some(), "dropped at the right edge: two groups");
+        assert_eq!((group_texts(&app, false), group_texts(&app, true)), (vec!["one", "three"], vec!["two"]));
+        assert_eq!(app.s.tabs[app.s.active].text, "two");
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let all = controls(&out);
+        let unnamed: Vec<_> = all.iter().filter(|(_, l)| l.is_none()).collect();
+        assert!(unnamed.is_empty(), "controls without a name: {unnamed:?}");
+        let seen = names(&out);
+        assert!(seen.contains("Divider between the tab groups"), "{seen:?}");
+        for want in ["one", "two", "three"] {
+            assert!(seen.contains(&format!("{want}, not saved")), "{want} missing from {seen:?}");
+        }
+        // the divider dragged: the left group gets a third of the width
+        let div = place_of(&out, "Divider between the tab groups");
+        let to = egui::pos2(div.x - 300.0, div.y);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(div)]);
+        frame(&ctx, &mut app, vec![press(div, left, true)]);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(div - vec2(20.0, 0.0))]);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
+        frame(&ctx, &mut app, vec![press(to, left, false)]);
+        let ratio = app.s.split.unwrap().ratio;
+        assert!(ratio < 0.4, "{ratio}");
+
+        // as on closing the window, then a new start from what was written
+        let (shown, active) = (app.s.shown(), app.s.active);
+        eframe::App::on_exit(&mut app);
+        drop(app);
+        let mut back = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+        assert_eq!((group_texts(&back, false), group_texts(&back, true)), (vec!["one", "three"], vec!["two"]));
+        assert_eq!((back.s.shown(), back.s.active), (shown, active));
+        assert!((back.s.split.unwrap().ratio - ratio).abs() < 0.001);
+        frame(&ctx, &mut back, vec![]);
+        let out = frame(&ctx, &mut back, vec![]);
+        assert!(names(&out).contains("Divider between the tab groups"));
+    }
+
+    /// Right-click a tab > Open to the side: two groups. A click on the other group brings it in front, and keys act there
+    /// (Ctrl+W closes its tab, Ctrl+T opens one in it); closing the last tab of a side joins the groups.
+    #[test]
+    fn open_to_the_side_from_the_menu_and_keys_follow_the_group_clicked() {
+        let d = Scratch::new("menu-split");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = three_tabs(&d, &ctx);
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let at = place_of(&out, "three");
+        let right = egui::PointerButton::Secondary;
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at), press(at, right, true), press(at, right, false)]);
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(names(&out).contains("Close tab"), "the tab's menu: {:?}", names(&out));
+        let item = place_of(&out, "Open to the side");
+        let left = egui::PointerButton::Primary;
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(item), press(item, left, true), press(item, left, false)]);
+        assert_eq!((group_texts(&app, false), group_texts(&app, true)), (vec!["one", "two"], vec!["three"]));
+        assert_eq!(app.s.tabs[app.s.active].text, "three");
+
+        // a click in the left group's text: keys act there now
+        frame(&ctx, &mut app, vec![]);
+        let spot = egui::pos2(200.0, 500.0);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(spot), press(spot, left, true), press(spot, left, false)]);
+        assert_eq!(app.s.tabs[app.s.active].text, "one", "the group clicked is in front");
+        frame(&ctx, &mut app, vec![key(Key::T, Modifiers::COMMAND)]);
+        assert_eq!(group_texts(&app, false), ["one", "two", ""], "Ctrl+T: a new tab in the group clicked");
+        frame(&ctx, &mut app, vec![key(Key::W, Modifiers::COMMAND)]);
+        assert_eq!(group_texts(&app, false), ["one", "two"]);
+        assert_eq!(group_texts(&app, true), ["three"], "the other group untouched");
+
+        // the right group's last tab closed with its close button: one group again
+        let out = frame(&ctx, &mut app, vec![]);
+        let close = place_of(&out, "Close three");
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(close), press(close, left, true), press(close, left, false)]);
+        assert!(app.s.split.is_none() && app.s.tabs.iter().all(|t| !t.right));
+        assert_eq!(app.s.tabs.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(!names(&out).contains("Divider between the tab groups"));
+    }
+
+    /// A long Markdown file, as a README is: sections with a heading, paragraphs, a list and code.
+    fn long_readme() -> String {
+        let mut t = String::from("# Project\n\nIntro paragraph.\n\n");
+        for n in 1..=40 {
+            t.push_str(&format!("## Section {n}\n\n"));
+            for p in 0..(1 + n % 4) {
+                t.push_str(&format!("Paragraph {p} of section {n}, long enough to take a line or two of the page. ").repeat(3));
+                t.push_str("\n\n");
+            }
+            if n % 3 == 0 {
+                t.push_str("- one item\n- another item\n- a third\n\n");
+            }
+            if n % 5 == 0 {
+                t.push_str("```sh\necho one\necho two\n```\n\n");
+            }
+        }
+        t
+    }
+
+    /// How many headings come before the top of a side of both views (its blocks' places and its scroll).
+    fn headings_above(blocks: &[md::Block], tops: &[f32], offset: f32) -> usize {
+        blocks.iter().zip(tops).filter(|(b, y)| matches!(b, md::Block::Heading { .. }) && **y <= offset + 1.0).count()
+    }
+
+    fn wheel(at: egui::Pos2, dy: f32) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    /// Both views: Ctrl+Shift+E shows a Markdown tab's text on the left and its page on the right. Scrolling either side
+    /// keeps the other at the same heading; typing shows on the page at once; the mode comes back per tab.
+    #[test]
+    fn both_views_keep_both_sides_at_the_same_heading_while_scrolling() {
+        let d = Scratch::new("both-views");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let file = d.0.join("README.md");
+        std::fs::write(&file, long_readme()).unwrap();
+        let mut s = Session::restore(d.store().load());
+        s.open(&file).unwrap();
+        theme::apply(&ctx, true, None);
+        let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+        frame(&ctx, &mut app, vec![key(Key::E, Modifiers::COMMAND | Modifiers::SHIFT)]);
+        let t = &app.s.tabs[0];
+        assert!(t.both && !t.formatted, "Ctrl+Shift+E: both views");
+        let out = frame(&ctx, &mut app, vec![]);
+        for want in ["Both views", "Formatted", "Source"] {
+            assert!(names(&out).contains(want), "{want} missing");
+        }
+        let id = app.s.tabs[0].id;
+        let at_same_heading = |app: &App| {
+            let tw = &app.twins[&id];
+            let blocks = &app.pages.iter().find(|p| p.id == id).unwrap().blocks;
+            (headings_above(blocks, &tw.text, tw.text_off), headings_above(blocks, &tw.page, tw.page_off))
+        };
+        for (x, dy) in [(300.0, -2600.0), (1000.0, -1900.0), (300.0, 1200.0), (1000.0, -5000.0)] {
+            frame(&ctx, &mut app, wheel(egui::pos2(x, 450.0), dy));
+            for _ in 0..90 {
+                frame(&ctx, &mut app, vec![]);
+            }
+            let (text, page) = at_same_heading(&app);
+            assert!(text >= 3, "scrolled well into the file: {text}");
+            assert_eq!(
+                text,
+                page,
+                "the text and the page at the same heading (after a scroll on the {})",
+                if x < 640.0 { "text" } else { "page" }
+            );
+        }
+        // typed in the text: on the page at once
+        let blocks = app.pages.iter().find(|p| p.id == id).unwrap().blocks.len();
+        app.s.set_text(0, format!("{}\n## Added\n", app.s.tabs[0].text));
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.pages.iter().find(|p| p.id == id).unwrap().blocks.len(), blocks + 1);
+        // Ctrl+E from both views: the page; Ctrl+E again: the text
+        frame(&ctx, &mut app, vec![key(Key::E, Modifiers::COMMAND)]);
+        assert!(app.s.tabs[0].formatted && !app.s.tabs[0].both);
+        frame(&ctx, &mut app, vec![key(Key::E, Modifiers::COMMAND)]);
+        assert!(!app.s.tabs[0].formatted && !app.s.tabs[0].both);
+    }
+
+    /// The new keys do what they say and nothing else, and no key is listed twice in docs/keys/notes.md.
+    #[test]
+    fn the_new_shortcuts_do_not_clash() {
+        let d = Scratch::new("keys-clash");
+        let ctx = egui::Context::default();
+        let file = d.0.join("a.md");
+        std::fs::write(&file, "# A\n").unwrap();
+        let mut s = Session::restore(d.store().load());
+        s.open(&file).unwrap();
+        s.new_tab();
+        s.activate(0);
+        let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+        let state = |app: &App| {
+            let t = &app.s.tabs[app.s.active];
+            (t.formatted, t.both, app.s.tabs.len(), app.s.split.is_some(), app.side.open, app.find.is_some())
+        };
+        assert_eq!(state(&app), (true, false, 2, false, false, false));
+        frame(&ctx, &mut app, vec![key(Key::E, Modifiers::COMMAND | Modifiers::SHIFT)]);
+        assert_eq!(state(&app), (false, true, 2, false, false, false), "Ctrl+Shift+E: both views only");
+        frame(&ctx, &mut app, vec![key(Key::E, Modifiers::COMMAND)]);
+        assert_eq!(state(&app), (true, false, 2, false, false, false), "Ctrl+E: the page only");
+        frame(&ctx, &mut app, vec![key(Key::Backslash, Modifiers::COMMAND)]);
+        assert_eq!(state(&app), (true, false, 2, true, false, false), "Ctrl+\\: to the side only");
+        assert!(app.s.tabs[app.s.active].right);
+        // on a text file Ctrl+Shift+E does nothing
+        app.act(&ctx, Act::Activate(1), Instant::now());
+        frame(&ctx, &mut app, vec![key(Key::E, Modifiers::COMMAND | Modifiers::SHIFT)]);
+        assert!(!app.s.tabs[1].both);
+
+        let doc = include_str!("../../../docs/keys/notes.md");
+        let mut seen = HashSet::new();
+        for row in doc.lines().filter(|l| l.starts_with("| ") && !l.starts_with("| Keys") && !l.starts_with("| ---")) {
+            let keys = row.split('|').nth(1).unwrap().trim();
+            for k in keys.split([',', '/']).map(str::trim).filter(|k| !k.is_empty()) {
+                assert!(seen.insert(k.to_string()), "{k} is listed twice");
+            }
+        }
+        for want in ["Ctrl + Shift + E", "Ctrl + \\"] {
+            assert!(seen.contains(want), "{want} not in the keys doc");
+        }
     }
 
     #[test]
