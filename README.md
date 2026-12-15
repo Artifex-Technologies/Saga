@@ -320,8 +320,9 @@ pasted nothing.
   fontconfig offers for that name. Code on a page is in the system's monospace font of the day.
 - Pictures placed on a page are in its hidden block, not in its Markdown, so GitHub shows a page's text without them (and
   without its ink). A deleted picture's file stays in the assets folder (Undo can bring it back).
-- A drawing on a file from elsewhere is drawn in the page's own text colour of the moment, so an SVG made on a dark page has
-  light lines; it is kept in memory until it is placed, which happens at the latest when the window closes.
+- A drawing on a file from elsewhere is saved with dark ink for its text colour, even when it was made in dark mode, since
+  other Markdown viewers mostly show it on white; it is kept in memory until it is placed, which happens at the latest when
+  the window closes.
 - Wrapped pictures make room beside whole blocks: the text beside one is narrower from the block it is put on until the block
   after its bottom, not line by line.
 - A moved note's links to anything other than pictures (another file next to a README, say) are not rewritten; Search reads

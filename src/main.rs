@@ -1693,7 +1693,9 @@ impl App {
             return;
         }
         let Some(sh) = self.sketches.get(&id).filter(|sh| !sh.is_empty()) else { return };
-        let text_colour = theme::palette_for(self.dark, self.accent).text;
+        // The picture is shown by other Markdown viewers, mostly on white: the text colour is the light theme's (dark ink),
+        // even when the drawing was made in dark mode.
+        let text_colour = theme::palette_for(false, self.accent).text;
         let strokes: Vec<(&ink::Stroke, f32)> = sh.ink.strokes.iter().map(|s| (&**s, sh.origin(s.anchor))).collect();
         let labels: Vec<(&ink::Label, f32)> = sh.ink.labels.iter().map(|l| (l, sh.origin(l.anchor))).collect();
         let top = strokes.iter().map(|(s, o)| s.bbox().min.y + o).chain(labels.iter().map(|(l, o)| l.at.y + o)).fold(f32::MAX, f32::min);
