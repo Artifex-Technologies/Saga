@@ -1,35 +1,24 @@
 //! Pages and their ink, without a window: what a page holds (its width, the font and text size it was made with, its paper,
-//! the strokes, text labels and pictures on it), how that is kept in the note's own file, how ink follows the text's blocks
-//! as the text changes, and the geometry the drawing tools need (hit tests, the lasso, straightening, filling, SVG).
+//! the strokes, text labels and pictures on it), how that is written as a container's `page.json` (mtzy.rs keeps the
+//! container), how ink follows the text's blocks as the text changes, and the geometry the drawing tools need (hit tests,
+//! the lasso, straightening, filling, SVG).
 //!
-//! **The file.** A page stays one Markdown file: its text is ordinary Markdown, and one hidden block at the very end, an HTML
-//! comment other viewers do not show, holds the rest:
-//!
-//! ```text
-//! <!-- yggdrasil-notes page v1
-//! {"v":1,"w":860,"font":"Atkinson Hyperlegible","size":15.5,"paper":"grid","tops":[0,38.5],"s":[…],"l":[…],"i":[…]}
-//! -->
-//! ```
-//!
-//! `w` is the page's width, `font` and `size` the font and text size it was made with, `tops` where each top-level block began
-//! when the page was last laid out (so ink of a block deleted before the page is shown again stays where it was). Each stroke
-//! (`s`) has its kind `k`, colour `c` ("text": the page's text colour; else `rrggbbaa`), width `w`, fill `f`, closed `z`, the
-//! top-level block it belongs to `a` (its index; none: the page itself) and its points `p`: x and y in quarters of a point,
-//! the first from its block's top, the rest as differences, zigzag varints in base64. Labels (`l`) and pictures (`i`, a file
-//! in the note's `<name>.assets` folder, its place: in line, wrapped left or right, behind or in front of the text) are
-//! anchored the same way. Two dashes never appear inside the block (they are written `--`), so nothing in it can end the
-//! comment early. A block that is damaged, or from a newer Notes, is left in the text untouched: the note opens as its text.
+//! **page.json.** `w` is the page's width, `font` and `size` the font and text size it was made with, `paper` its paper,
+//! `tops` where each top-level block began when the page was last laid out (so ink of a block deleted before the page is
+//! shown again stays where it was), and `h` a fingerprint of each of those blocks' text (FNV-1a, 64 bits, of the block's
+//! source trimmed, as 16 hex digits): read again against a text changed elsewhere, each block is found again by its
+//! fingerprint. Each stroke (`s`) has its kind `k`, colour `c` ("text": the page's text colour; else `rrggbbaa`), width `w`,
+//! fill `f`, closed `z`, the top-level block it belongs to `a` (its index; none: the page itself) and its points `p`: x and y
+//! in quarters of a point, the first from its block's top, the rest as differences, zigzag varints in base64. Labels (`l`)
+//! and pictures (`i`, a file in the container's `pictures/`, its place: in line, wrapped left or right, behind or in front of
+//! the text) are anchored the same way. docs/MTZY.md has the whole format.
 
 use crate::md;
 use eframe::egui::{pos2, vec2, Color32, Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-/// The hidden block's version.
-pub const VERSION: u32 = 1;
-const MARK: &str = "<!-- yggdrasil-notes page v";
 /// A page's width (at 100 %), as the formatted view's widest text.
 pub const PAGE_WIDTH: f32 = crate::page::MAX_WIDTH;
 /// Points are kept in quarters of a point.
@@ -248,7 +237,8 @@ impl Place {
     }
 }
 
-/// A picture on the page: a file in the note's assets folder, where it is and how big.
+/// A picture on the page: its file's name (its bytes are the page's `files`, in the container's `pictures/`), where it is and
+/// how big.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Picture {
     pub file: String,
@@ -296,6 +286,13 @@ pub struct Sheet {
     pub size: f32,
     pub paper: Paper,
     pub ink: Snap,
+    /// The text is plain (a `.txt` file): its blocks are its paragraphs, not Markdown's.
+    pub plain: bool,
+    /// The pictures' bytes by file name (what the container's `pictures/` holds). A deleted picture's bytes stay while the
+    /// page is open, so Undo can bring it back; only the pictures on the page are written.
+    pub files: BTreeMap<String, Arc<[u8]>>,
+    /// Names this page's pictures for the window's image loader (`bytes://` addresses), unique in the process.
+    key: u64,
     /// The ids of the text's top-level blocks, in order.
     ids: Vec<u32>,
     /// What each of those blocks' source was (a hash), to find them again after the text changed.
@@ -317,9 +314,8 @@ impl PartialEq for Sheet {
 }
 
 impl Sheet {
-    /// A new page for `text`, in `font` at `size`.
-    pub fn new(font: &str, size: f32, text: &str, generation: u64) -> Sheet {
-        let hashes = block_hashes(text);
+    /// A new page, in `font` at `size`, for a text whose blocks are `hashes` (`hashes_at`, `block_hashes`) at `generation`.
+    pub fn new(font: &str, size: f32, hashes: Vec<u64>, generation: u64, plain: bool) -> Sheet {
         let n = hashes.len() as u32;
         Sheet {
             width: PAGE_WIDTH,
@@ -327,6 +323,9 @@ impl Sheet {
             size,
             paper: Paper::Blank,
             ink: Snap::default(),
+            plain,
+            files: BTreeMap::new(),
+            key: UIDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             ids: (0..n).collect(),
             hashes,
             tops: HashMap::new(),
@@ -340,6 +339,27 @@ impl Sheet {
     /// Nothing drawn or placed on it.
     pub fn is_empty(&self) -> bool {
         self.ink.strokes.is_empty() && self.ink.labels.is_empty() && self.ink.pictures.is_empty()
+    }
+
+    /// The address a picture of this page is loaded by (its bytes given with it).
+    pub fn picture_uri(&self, file: &str) -> String {
+        format!("bytes://notes-page/{}/{file}", self.key)
+    }
+
+    /// `bytes` kept as a picture of this page under a name of its own made from `stem` and `ext`: the name.
+    pub fn add_file(&mut self, stem: &str, ext: &str, bytes: Vec<u8>) -> String {
+        let clean: String = stem.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\') { '_' } else { c }).collect();
+        let clean = clean.trim().trim_start_matches('.');
+        let stem = if clean.is_empty() { "picture" } else { clean };
+        let dot = if ext.is_empty() { String::new() } else { format!(".{ext}") };
+        let mut name = format!("{stem}{dot}");
+        let mut n = 2;
+        while self.files.contains_key(&name) {
+            name = format!("{stem} {n}{dot}");
+            n += 1;
+        }
+        self.files.insert(name.clone(), bytes.into());
+        name
     }
 
     #[cfg(test)]
@@ -389,7 +409,7 @@ impl Sheet {
     /// when text above it changes; a block no longer there lets its ink go free where it last was.
     pub fn sync(&mut self, text: &str, generation: u64) {
         if self.generation != Some(generation) {
-            self.sync_hashes(&block_hashes(text), generation);
+            self.sync_hashes(&block_hashes(text, self.plain), generation);
         }
     }
 
@@ -398,17 +418,10 @@ impl Sheet {
         if self.generation == Some(generation) {
             return;
         }
+        // just read from its container, `hashes` are the fingerprints kept there: the text may have been changed elsewhere
+        // since, and its blocks are found again by them as after any edit
         let hashes = hashes.to_vec();
-        if self.generation.is_none() {
-            // just read from its file: the ids are the blocks' places there
-            while self.ids.len() < hashes.len() {
-                self.ids.push(self.next_id);
-                self.next_id += 1;
-            }
-            self.ids.truncate(hashes.len());
-        } else {
-            self.ids = remap(&self.hashes, &hashes, &self.ids, &mut self.next_id);
-        }
+        self.ids = remap(&self.hashes, &hashes, &self.ids, &mut self.next_id);
         self.hashes = hashes;
         self.generation = Some(generation);
         self.free_lost();
@@ -482,17 +495,18 @@ impl Sheet {
         true
     }
 
-    /// The hidden block for this page as the file keeps it (`text`, of generation `generation`, is what it is kept with).
-    pub fn encode(&mut self, text: &str, generation: u64) -> String {
+    /// The page as a container's `page.json` (`text`, of generation `generation`, is the text it is kept with: its blocks'
+    /// fingerprints are written with it).
+    pub fn page_json(&mut self, text: &str, generation: u64) -> String {
         self.sync(text, generation);
         let index = |a: Option<u32>| a.and_then(|a| self.index_of(a));
         let wire = Wire {
-            v: VERSION,
             w: round2(self.width),
             font: self.font.clone(),
             size: round2(self.size),
             paper: self.paper.name().into(),
             tops: self.ids.iter().map(|id| round2(self.top_of(*id).unwrap_or(0.0))).collect(),
+            h: self.hashes.iter().map(|h| format!("{h:016x}")).collect(),
             s: self
                 .ink
                 .strokes
@@ -535,16 +549,21 @@ impl Sheet {
                 })
                 .collect(),
         };
-        let json = serde_json::to_string(&wire).unwrap_or_default().replace("--", "-\\u002d");
-        format!("{MARK}{VERSION}\n{json}\n-->\n")
+        serde_json::to_string(&wire).unwrap_or_default()
     }
 
-    /// The page from a hidden block's JSON; None when it cannot be read whole.
-    fn decode(json: &str) -> Option<Sheet> {
+    /// The page from a container's `page.json` (`plain`: its text file is plain text); None when it cannot be read whole.
+    /// Its pictures' bytes are given after (`files`).
+    pub fn from_json(json: &str, plain: bool) -> Option<Sheet> {
         let w: Wire = serde_json::from_str(json).ok()?;
-        if w.v != VERSION || !(w.w.is_finite() && w.w > 50.0 && w.size.is_finite() && w.size > 4.0) {
+        if !(w.w.is_finite() && w.w > 50.0 && w.w < 100_000.0 && w.size.is_finite() && w.size > 4.0 && w.size < 1000.0) {
             return None;
         }
+        if w.h.len() != w.tops.len() || w.tops.iter().any(|t| !t.is_finite()) {
+            return None;
+        }
+        let hashes =
+            w.h.iter().map(|h| (h.len() == 16).then(|| u64::from_str_radix(h, 16).ok()).flatten()).collect::<Option<Vec<u64>>>()?;
         let n = w.tops.len() as u32;
         let id = |a: Option<usize>| -> Option<Option<u32>> {
             match a {
@@ -559,8 +578,11 @@ impl Sheet {
             size: w.size,
             paper: Paper::parse(&w.paper),
             ink: Snap::default(),
+            plain,
+            files: BTreeMap::new(),
+            key: UIDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             ids: (0..n).collect(),
-            hashes: vec![],
+            hashes,
             tops: w.tops.iter().enumerate().map(|(i, t)| (i as u32, *t)).collect(),
             next_id: n,
             generation: None,
@@ -594,14 +616,13 @@ impl Sheet {
     }
 }
 
-/// A picture's file name as kept: a plain name in the assets folder, never a path out of it.
+/// A picture's file name as kept: a plain name in the container's `pictures/`, never a path out of it.
 pub fn safe_name(f: &str) -> bool {
     !f.is_empty() && !f.contains(['/', '\\', '\0']) && f != "." && f != ".."
 }
 
 #[derive(Serialize, Deserialize)]
 struct Wire {
-    v: u32,
     w: f32,
     font: String,
     size: f32,
@@ -609,6 +630,8 @@ struct Wire {
     paper: String,
     #[serde(default)]
     tops: Vec<f32>,
+    #[serde(default)]
+    h: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     s: Vec<WStroke>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -660,44 +683,6 @@ fn round2(v: f32) -> f32 {
 
 fn quant(v: f32) -> f32 {
     (v * QUANTUM).round() / QUANTUM
-}
-
-// ---------------------------------------------------------------- the file: text and hidden block
-
-/// A note's text and its page: the text without the hidden block and the page, when the file ends with a block this Notes
-/// reads. Anything else (no block, a damaged one, one from a newer Notes) is all text and no page.
-pub fn split(file: &str) -> (String, Option<Sheet>) {
-    let Some(at) = file.rfind(MARK) else { return (file.to_string(), None) };
-    let rest = &file[at + MARK.len()..];
-    let Some(end) = rest.find("-->") else { return (file.to_string(), None) };
-    if !rest[end + 3..].trim().is_empty() {
-        return (file.to_string(), None);
-    }
-    let inner = &rest[..end];
-    let Some((version, json)) = inner.split_once('\n') else { return (file.to_string(), None) };
-    if version.trim() != VERSION.to_string() {
-        return (file.to_string(), None);
-    }
-    let Some(sheet) = Sheet::decode(json.trim()) else { return (file.to_string(), None) };
-    let body = &file[..at];
-    let body = body.strip_suffix("\n\n").or_else(|| body.strip_suffix('\n')).unwrap_or(body);
-    (body.to_string(), Some(sheet))
-}
-
-/// A note's file: its text, and after it the page's hidden block (`split` gives both back).
-pub fn join(text: &str, block: &str) -> String {
-    let mut out = String::with_capacity(text.len() + block.len() + 2);
-    out.push_str(text);
-    if !text.is_empty() {
-        out.push_str("\n\n");
-    }
-    out.push_str(block);
-    out
-}
-
-/// The text without a hidden block at its end (what a search looks in).
-pub fn text_of(file: &str) -> String {
-    split(file).0
 }
 
 // ---------------------------------------------------------------- points, compactly
@@ -781,9 +766,9 @@ fn decode_points(s: &str) -> Option<Vec<Pos2>> {
 
 // ---------------------------------------------------------------- blocks: finding them again after an edit
 
-/// A hash of each top-level block's source, in order.
-pub fn block_hashes(text: &str) -> Vec<u64> {
-    hashes_at(text, &md::parse_mapped(text).1)
+/// The fingerprint of each top-level block's source, in order (`plain`: a plain text, whose blocks are its paragraphs).
+pub fn block_hashes(text: &str, plain: bool) -> Vec<u64> {
+    hashes_at(text, &md::parse_as(text, plain).1)
 }
 
 /// The same, given where each top-level block begins (bytes).
@@ -793,11 +778,15 @@ pub fn hashes_at(text: &str, starts: &[usize]) -> Vec<u64> {
         .enumerate()
         .map(|(k, &s)| {
             let e = starts.get(k + 1).copied().unwrap_or(text.len()).max(s);
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            text.get(s..e).unwrap_or("").trim().hash(&mut h);
-            h.finish()
+            fingerprint(text.get(s..e).unwrap_or("").trim())
         })
         .collect()
+}
+
+/// A block's fingerprint as page.json keeps it: FNV-1a, 64 bits, of its UTF-8 bytes (the same in every build and on every
+/// machine, unlike the standard library's hasher).
+pub fn fingerprint(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 /// The ids for the blocks `new`, the blocks `old` having had `ids`: a block found unchanged keeps its id (the longest run of
@@ -1206,7 +1195,7 @@ mod tests {
     }
 
     fn page(text: &str) -> Sheet {
-        let mut s = Sheet::new("Atkinson Hyperlegible", 15.5, text, 1);
+        let mut s = Sheet::new("Atkinson Hyperlegible", 15.5, block_hashes(text, false), 1, false);
         s.set_tops(&[0.0, 40.0, 80.0, 120.0][..s.ids().len().min(4)]);
         s
     }
@@ -1224,22 +1213,15 @@ mod tests {
     }
 
     #[test]
-    fn the_hidden_block_round_trips() {
+    fn page_json_round_trips() {
         let text = "# Map\n\nThe river -- and the bridge.\n\n- one\n- two\n";
         let mut s = page(text);
         s.paper = Paper::Grid;
-        let mut a = Stroke::new(Kind::Pen, Colour::Text, 2.5, pts(&[(1.0, 2.0), (30.0, 4.25)]), false, Some(1));
-        a.fill = None;
+        let a = Stroke::new(Kind::Pen, Colour::Text, 2.5, pts(&[(1.0, 2.0), (30.0, 4.25)]), false, Some(1));
         let mut b = Stroke::new(Kind::Rect, Colour::Rgba([200, 30, 40, 255]), 3.0, rect_points(pos2(0.0, 0.0), pos2(9.0, 9.0)), true, None);
         b.fill = Some(Colour::Rgba([1, 2, 3, 128]));
         s.ink.strokes = vec![Arc::new(a), Arc::new(b)];
-        s.ink.labels.push(Label {
-            anchor: Some(2),
-            at: pos2(5.0, 6.0),
-            text: "North --> here <!-- x".into(),
-            colour: Colour::Text,
-            size: 16.0,
-        });
+        s.ink.labels.push(Label { anchor: Some(2), at: pos2(5.0, 6.0), text: "North \"here\"".into(), colour: Colour::Text, size: 16.0 });
         s.ink.pictures.push(Picture {
             file: "pic 1.png".into(),
             anchor: Some(0),
@@ -1247,45 +1229,38 @@ mod tests {
             size: vec2(320.0, 200.0),
             place: Place::Left,
         });
-        let block = s.encode(text, 1);
-        assert!(block.starts_with("<!-- yggdrasil-notes page v1\n") && block.ends_with("\n-->\n"), "{block}");
-        assert_eq!(block.matches("--").count(), 2, "only the comment's own dashes: {block}");
-        let file = join(text, &block);
-        let (back, sheet) = split(&file);
-        assert_eq!(back, text, "the text comes back exactly");
-        let sheet = sheet.expect("the page comes back");
-        assert_eq!(sheet, s);
-        assert_eq!(sheet.top_of(2), Some(80.0));
-        // an empty text, and a text without a newline at its end
-        for t in ["", "x"] {
-            let mut p = Sheet::new("F", 15.5, t, 0);
-            let (b, sh) = split(&join(t, &p.encode(t, 0)));
-            assert_eq!((b.as_str(), sh.is_some()), (t, true));
-        }
-        // the Markdown viewer sees no trace of it
-        assert_eq!(md::parse(&file), md::parse(text));
+        let json = s.page_json(text, 1);
+        assert!(json.contains("\"h\":[\"") && json.contains("\"tops\":[0.0,40.0,80.0]"), "{json}");
+        let mut back = Sheet::from_json(&json, false).expect("the page comes back");
+        assert_eq!(back, s);
+        assert_eq!(back.top_of(2), Some(80.0));
+        back.sync(text, 5);
+        assert_eq!(back.ink.strokes[0].anchor.and_then(|a| back.index_of(a)), Some(1), "found again by its fingerprint");
+        // fingerprints are fixed: the same on every machine and in every build
+        assert_eq!(fingerprint(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fingerprint("a"), 0xaf63_dc4c_8601_ec8c);
     }
 
     #[test]
-    fn a_damaged_block_opens_as_plain_text() {
+    fn a_damaged_page_is_refused() {
         let text = "# Map\n\nWords.\n";
         let mut s = page(text);
-        s.ink.strokes.push(Arc::new(Stroke::new(Kind::Pen, Colour::Text, 2.0, pts(&[(0.0, 0.0), (5.0, 5.0)]), false, None)));
-        let good = join(text, &s.encode(text, 1));
+        s.ink.strokes.push(Arc::new(Stroke::new(Kind::Pen, Colour::Text, 2.0, pts(&[(0.0, 0.0), (5.0, 5.0)]), false, Some(1))));
+        let good = s.page_json(text, 1);
+        assert!(Sheet::from_json(&good, false).is_some());
         let damaged = [
             good.replace("\"k\":\"pen\"", "\"k\":\"brush\""),
             good.replacen('{', "{{", 1),
-            good.replace("-->", ""),
-            good.replace("page v1", "page v9"),
-            format!("{good}more text after it\n"),
             good.replace("\"p\":\"", "\"p\":\"%"),
+            good.replace("\"h\":[\"", "\"h\":[\"zz"),
+            good.replace("\"w\":860.0", "\"w\":1e30"),
+            good.replace("\"tops\":[0.0,40.0]", "\"tops\":[0.0]"),
+            good.replace("\"a\":1", "\"a\":99"),
+            String::new(),
         ];
         for f in damaged {
-            let (t, sheet) = split(&f);
-            assert!(sheet.is_none(), "{f}");
-            assert_eq!(t, f, "nothing of it is dropped");
+            assert!(Sheet::from_json(&f, false).is_none(), "{f}");
         }
-        assert_eq!(split("no block at all").0, "no block at all");
     }
 
     #[test]
@@ -1297,17 +1272,22 @@ mod tests {
         let edited = "# Map\n\nA new paragraph.\n\nThe river.\n\nThe bridge.\n";
         s.sync(edited, 2);
         assert_eq!(s.index_of(bridge), Some(3), "the bridge is the fourth block now, and keeps its ink");
-        // and after the file is written and read again
-        let file = join(edited, &s.encode(edited, 2));
-        let (t, back) = split(&file);
-        let mut back = back.unwrap();
-        back.sync(&t, 7);
+        // written as the text was then, read again against a text changed meanwhile (another paragraph above, elsewhere)
+        let json = s.page_json(edited, 2);
+        let mut back = Sheet::from_json(&json, false).unwrap();
+        let later = "# Map\n\nFirst.\n\nA new paragraph.\n\nThe river.\n\nThe bridge.\n";
+        back.sync(later, 7);
         let anchor = back.ink.strokes[0].anchor.unwrap();
-        assert_eq!(back.index_of(anchor), Some(3));
+        assert_eq!(back.index_of(anchor), Some(4));
         // an edited paragraph keeps its ink too
-        let worded = "# Map\n\nA new paragraph.\n\nThe river.\n\nThe old bridge.\n";
+        let worded = "# Map\n\nFirst.\n\nA new paragraph.\n\nThe river.\n\nThe old bridge.\n";
         back.sync(worded, 8);
-        assert_eq!(back.index_of(back.ink.strokes[0].anchor.unwrap()), Some(3));
+        assert_eq!(back.index_of(back.ink.strokes[0].anchor.unwrap()), Some(4));
+        // a plain text's blocks are its paragraphs, Markdown or not
+        let mut p = Sheet::new("F", 15.5, block_hashes("# not a heading\n\n- nor a list\n", true), 0, true);
+        assert_eq!(p.ids().len(), 2);
+        p.sync("new\n\n# not a heading\n\n- nor a list\n", 1);
+        assert_eq!(p.ids().len(), 3);
     }
 
     #[test]

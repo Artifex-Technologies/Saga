@@ -22,10 +22,12 @@ zbus = "5"
 # the formatted view of Markdown tabs (md.rs, page.rs): pictures from the file's folder, and the Markdown parser
 egui_extras = { version = "0.38.0", features = ["file", "image", "svg"] }
 # egui_extras' "image" loader decodes only the formats switched on here (the pictures in a document); called directly to read a
-# picture's size when it is put on a page, and to write a pasted one as PNG into the note's assets folder
+# picture's size when it is put on a page, and to write a pasted one as PNG onto the page (into its container)
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 # the local time of the dates in the sidebar's lists (localtime_r, as agent-usage reads it)
 libc = "0.2"
+# a page's container (`Name.mtzy`, mtzy.rs): a zip, deflate in pure Rust (zlib-rs), the same crate and features as the report
+zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # the notes' tags (the user.xdg.tags attribute, the fallback store, colours and names), shared with Minos
 yggdrasil-tags = { path = "../tags" }

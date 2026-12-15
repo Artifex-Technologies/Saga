@@ -15,7 +15,6 @@ use eframe::egui::{
     pos2, vec2, Color32, FontId, Key, Pos2, Rect, Sense, Shape, Vec2,
 };
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use yggdrasil_ui::theme::Palette;
 
@@ -167,15 +166,14 @@ impl Default for Tools {
     }
 }
 
-/// What the page is drawn with this frame: the Draw switch, whether the press now is a finger (and fingers draw), which press
-/// it is, and whether this is a page (pictures and paper) or a drawing on a file outside the Notes folder.
+/// What the page is drawn with this frame: the Draw switch, whether the press now is a finger (and fingers draw), and which
+/// press it is.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Input {
     pub draw: bool,
     pub finger: bool,
     pub finger_draws: bool,
     pub gesture: u64,
-    pub page: bool,
 }
 
 enum Live {
@@ -496,16 +494,7 @@ fn transform_selection(sheet: &mut Sheet, cv: &Canvas, pivot: Pos2, k: f32, d: V
 
 /// The page's ink and pictures drawn over the laid-out page, and the pen's (or mouse's, or finger's) work on them.
 #[allow(clippy::too_many_arguments)]
-pub fn show(
-    ui: &mut egui::Ui,
-    laid: &Laid,
-    sheet: &mut Sheet,
-    cv: &mut Canvas,
-    tools: &mut Tools,
-    input: Input,
-    pal: &Palette,
-    assets: Option<&Path>,
-) -> Outcome {
+pub fn show(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, tools: &mut Tools, input: Input, pal: &Palette) -> Outcome {
     let mut out = Outcome::default();
     sheet.set_tops(&laid.tops);
     let clip = ui.clip_rect();
@@ -518,10 +507,8 @@ pub fn show(
         cv.sel_labels.clear();
         commit_label(sheet, cv, tools, &mut out);
     }
-    paint(ui, laid, sheet, cv, tools, input, pal, assets);
-    if input.page {
-        pictures(ui, laid, sheet, cv, tools, input, &mut out);
-    }
+    paint(ui, laid, sheet, cv, tools, input, pal);
+    pictures(ui, laid, sheet, cv, tools, input, &mut out);
     write_label(ui, laid, sheet, cv, tools, &mut out);
     out
 }
@@ -835,7 +822,7 @@ fn fill_at(sheet: &mut Sheet, tools: &Tools, p: Pos2, out: &mut Outcome) {
 
 /// The paper, the pictures, the ink, the labels, the selection, the stroke being drawn and the ruler.
 #[allow(clippy::too_many_arguments)]
-fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Tools, input: Input, pal: &Palette, assets: Option<&Path>) {
+fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Tools, input: Input, pal: &Palette) {
     let (o, s) = (laid.column.min, laid.scale);
     let to_screen = |p: Pos2| o + p.to_vec2() * s;
     let clip = ui.clip_rect();
@@ -850,7 +837,7 @@ fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Too
     };
     let mut under: Vec<Shape> = vec![];
     // the paper, over the page's width and the part in view
-    if input.page && sheet.paper != Paper::Blank {
+    if sheet.paper != Paper::Blank {
         let step = PAPER_STEP * s;
         let area = Rect::from_x_y_ranges(
             laid.column.left() - step..=laid.column.right() + step,
@@ -884,24 +871,22 @@ fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Too
     }
     // pictures: their own rectangles, moved or resized as they are dragged
     let mut over: Vec<Shape> = vec![];
-    if input.page {
-        for (k, p) in sheet.ink.pictures.iter().enumerate() {
-            let mut r = picture_rect(sheet, laid, k);
-            if let Some((_, d)) = cv.pic_move.filter(|m| m.0 == k) {
-                r = r.translate(d);
-            }
-            if let Some((_, f)) = cv.pic_scale.filter(|m| m.0 == k) {
-                r = Rect::from_min_size(r.min, r.size() * f);
-            }
-            if !r.intersects(clip) {
-                continue;
-            }
-            let shape = picture_shape(ui, assets, p, r, pal);
-            if p.place == Place::Behind {
-                under.push(shape);
-            } else {
-                over.push(shape);
-            }
+    for (k, p) in sheet.ink.pictures.iter().enumerate() {
+        let mut r = picture_rect(sheet, laid, k);
+        if let Some((_, d)) = cv.pic_move.filter(|m| m.0 == k) {
+            r = r.translate(d);
+        }
+        if let Some((_, f)) = cv.pic_scale.filter(|m| m.0 == k) {
+            r = Rect::from_min_size(r.min, r.size() * f);
+        }
+        if !r.intersects(clip) {
+            continue;
+        }
+        let shape = picture_shape(ui, sheet, p, r, pal);
+        if p.place == Place::Behind {
+            under.push(shape);
+        } else {
+            over.push(shape);
         }
     }
     // the ink: each stroke's triangles made once, copied where its block is now
@@ -1015,11 +1000,18 @@ fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Too
     }
 }
 
-/// A picture's file drawn into `r`: the picture once it is loaded; a frame with its name when it is missing.
-fn picture_shape(ui: &egui::Ui, assets: Option<&Path>, p: &Picture, r: Rect, pal: &Palette) -> Shape {
-    let Some(dir) = assets else { return Shape::Noop };
-    let uri = format!("file://{}", dir.join(&p.file).display());
-    match egui::Image::new(uri).load_for_size(ui.ctx(), r.size()) {
+/// A picture of the page drawn into `r` from the bytes the page keeps: the picture once it is loaded; a frame with its name
+/// when it is missing or cannot be read.
+fn picture_shape(ui: &egui::Ui, sheet: &Sheet, p: &Picture, r: Rect, pal: &Palette) -> Shape {
+    let loaded = match sheet.files.get(&p.file) {
+        Some(bytes) => {
+            let source =
+                egui::ImageSource::Bytes { uri: sheet.picture_uri(&p.file).into(), bytes: egui::load::Bytes::Shared(bytes.clone()) };
+            egui::Image::new(source).load_for_size(ui.ctx(), r.size())
+        }
+        None => Err(egui::load::LoadError::NotSupported),
+    };
+    match loaded {
         Ok(egui::load::TexturePoll::Ready { texture }) => {
             Shape::image(texture.id, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE)
         }

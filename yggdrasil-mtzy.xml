@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A Notes page's drawing, kept beside its note (Name.mtzy for Name.md or Name.txt): docs/MTZY.md. Opened, it opens its note in Notes. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-yggdrasil-mtzy">
+    <comment>Notes drawing</comment>
+    <sub-class-of type="application/zip"/>
+    <generic-icon name="x-office-drawing"/>
+    <glob pattern="*.mtzy"/>
+    <magic priority="60">
+      <match type="string" value="application/x-yggdrasil-mtzy" offset="38"/>
+    </magic>
+  </mime-type>
+</mime-info>

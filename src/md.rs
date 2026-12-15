@@ -120,6 +120,44 @@ pub fn parse(text: &str) -> Vec<Block> {
     parse_mapped(text).0
 }
 
+/// The blocks of a text and where each top-level block begins: Markdown's (`parse_mapped`), or for a plain text (`plain`, a
+/// `.txt` file drawn on) its paragraphs, each line kept as it is (`plain_mapped`).
+pub fn parse_as(text: &str, plain: bool) -> (Vec<Block>, Vec<usize>) {
+    if plain {
+        plain_mapped(text)
+    } else {
+        parse_mapped(text)
+    }
+}
+
+/// A plain text's paragraphs (runs of lines between blank lines) as blocks of plain text, its lines kept, nothing in it read as
+/// Markdown; and where each begins (bytes).
+pub fn plain_mapped(text: &str) -> (Vec<Block>, Vec<usize>) {
+    let (mut blocks, mut starts) = (vec![], vec![]);
+    let mut para: Vec<Inline> = vec![];
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        if body.trim().is_empty() {
+            if !para.is_empty() {
+                blocks.push(Block::Para(std::mem::take(&mut para)));
+            }
+        } else {
+            if para.is_empty() {
+                starts.push(at);
+            } else {
+                para.push(Inline::Break);
+            }
+            para.push(Inline::Text { text: body.to_string(), style: Style::default(), link: None });
+        }
+        at += line.len();
+    }
+    if !para.is_empty() {
+        blocks.push(Block::Para(para));
+    }
+    (blocks, starts)
+}
+
 /// The blocks of a Markdown text, and where in the text (bytes) each top-level block begins, in order (both views keep the
 /// text and the page at the same block with these).
 pub fn parse_mapped(text: &str) -> (Vec<Block>, Vec<usize>) {
@@ -574,6 +612,15 @@ mod tests {
 
     fn t(s: &str) -> Inline {
         Inline::Text { text: s.into(), style: Style::default(), link: None }
+    }
+
+    #[test]
+    fn a_plain_text_is_its_paragraphs() {
+        let text = "# not a heading\n*kept*\n\n\n- nor a list\r\n";
+        let (b, starts) = plain_mapped(text);
+        assert_eq!(b, vec![Block::Para(vec![t("# not a heading"), Inline::Break, t("*kept*")]), Block::Para(vec![t("- nor a list")])]);
+        assert_eq!(starts, vec![0, 25]);
+        assert_eq!(plain_mapped(""), (vec![], vec![]));
     }
 
     #[test]

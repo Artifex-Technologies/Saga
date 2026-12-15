@@ -6,10 +6,10 @@
 //! side by side, scrolling together. The sidebar (sidebar.rs, library.rs) lists Pinned, Recent and the folders of
 //! `~/Documents/Notes`; notes in that folder are saved as they are typed. A tab dragged to the window's right edge (or
 //! right-click > Open to the side, Ctrl+\) splits the window into two tab groups with a divider between them (session.rs).
-//! With the Draw switch on (Ctrl+Shift+D), the pen draws on a Markdown tab's formatted page (canvas.rs); a note in the Notes
-//! folder becomes a page at its first drawing (ink.rs: one file, the ink in a hidden block after the text); on a Markdown file
-//! from elsewhere a drawing goes into the text as an SVG picture. A finger scrolls and never draws unless View > Draw with
-//! finger is on, and touches are ignored while the pen is down (touch.rs).
+//! With the Draw switch on (Ctrl+Shift+D), the pen draws on the page of a Markdown or `.txt` tab (canvas.rs); the note becomes
+//! a page at its first drawing (ink.rs), kept beside its file in `Name.mtzy` (mtzy.rs), which is written as it is drawn; the
+//! text file itself is never changed by drawing. A finger scrolls and never draws unless View > Draw with finger is on, and
+//! touches are ignored while the pen is down (touch.rs).
 //!
 //! Light: nothing runs while nothing changes. The window is drawn on input only; the cache is written by a thread of its own
 //! half a second after the last change (and at least every two seconds while changes keep coming); besides that only the Undo
@@ -25,6 +25,7 @@ mod ink;
 mod instance;
 mod library;
 mod md;
+mod mtzy;
 mod page;
 mod session;
 mod sidebar;
@@ -54,6 +55,8 @@ const WRITE_AFTER: Duration = Duration::from_millis(500);
 const WRITE_AT_LEAST: Duration = Duration::from_secs(2);
 /// How long a message (Saved, a file that could not be opened) stays in the status bar.
 const NOTE_FOR: Duration = Duration::from_secs(4);
+/// A picture larger than this is not put on a page (it would be copied into the page's container).
+const MAX_PICTURE: u64 = 64 << 20;
 /// A tab's title in the strip, at most this long.
 const TAB_CHARS: usize = 22;
 /// The divider between two tab groups, this wide.
@@ -98,7 +101,7 @@ enum Act {
     ToSide(usize),
     /// The divider between the tab groups moved (the left group's share of the width).
     Ratio(f32),
-    /// The Draw switch (Ctrl+Shift+D): the pen draws on a Markdown page, or points.
+    /// The Draw switch (Ctrl+Shift+D): the pen draws on a page, or points.
     Draw,
     /// "Draw with finger" on or off.
     Finger,
@@ -108,17 +111,15 @@ enum Act {
     Paper(ink::Paper),
     /// Pictures from files onto the page (the file chooser).
     InsertPicture,
-    /// The drawing on a Markdown file from outside the Notes folder put into its text, as an SVG picture.
-    PlaceDrawing,
 }
 
-/// How a tab's page is drawn on: not at all; a page (its ink in its file); a note in the Notes folder with the Draw switch on,
-/// a page from its first drawing (`page: true`); or a Markdown file from elsewhere, whose drawing becomes a picture in its text.
+/// How a tab's page is drawn on: not at all; a page (its ink in its container); or, with the Draw switch on, a note not drawn
+/// on yet, laid out as a page already and a page from its first drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InkMode {
     Off,
     Page,
-    Sketch { page: bool },
+    Fresh,
 }
 
 /// A picture for the page: a file, or one pasted.
@@ -131,25 +132,6 @@ enum PictureFrom {
 fn is_picture(p: &Path) -> bool {
     let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg")
-}
-
-/// `text` with `line` put between its top-level blocks, after block `k` (none: at the start).
-fn insert_after_block(text: &str, k: Option<usize>, line: &str) -> String {
-    let starts = md::parse_mapped(text).1;
-    let at = match k {
-        None => 0,
-        Some(k) => starts.get(k + 1).copied().unwrap_or(text.len()),
-    };
-    let (before, after) = (text[..at].trim_end_matches('\n'), &text[at..]);
-    let mut out = String::with_capacity(text.len() + line.len() + 4);
-    out.push_str(before);
-    if !before.is_empty() {
-        out.push_str("\n\n");
-    }
-    out.push_str(line);
-    out.push_str(if after.is_empty() { "\n" } else { "\n\n" });
-    out.push_str(after);
-    out
 }
 
 /// A tab being dragged by its title (its id): dropped at the window's right edge, or on the other group, it goes there.
@@ -298,11 +280,9 @@ struct App {
     anchor_until: Option<Instant>,
     /// The tabs links were followed from, the last one last (Alt+Left goes back to it).
     back: Vec<u64>,
-    /// The drawing tools chosen, each shown tab's drawing as it goes, the drawings not (yet) on a page by tab id (a note's
-    /// before its first stroke, a file's from outside the Notes folder), and the pen told from a finger.
+    /// The drawing tools chosen, each shown tab's drawing as it goes, and the pen told from a finger.
     tools: canvas::Tools,
     canvases: HashMap<u64, canvas::Canvas>,
-    sketches: HashMap<u64, ink::Sheet>,
     touches: touch::Touches,
     /// The system's font now (a new page is made in it), read again when the font settings change.
     font: Option<(u64, String)>,
@@ -348,7 +328,6 @@ impl App {
             back: Vec::new(),
             tools: canvas::Tools::default(),
             canvases: HashMap::new(),
-            sketches: HashMap::new(),
             touches: touch::Touches::default(),
             font: None,
         }
@@ -393,8 +372,7 @@ impl App {
 
     fn save_to(&mut self, i: usize, path: PathBuf) {
         let (crlf, bom) = (self.s.tabs[i].crlf, self.s.tabs[i].bom);
-        let text = self.s.file_text(i);
-        match files::write(&path, &text, crlf, bom) {
+        match files::write(&path, &self.s.tabs[i].text, crlf, bom) {
             Ok(stamp) => {
                 self.s.saved(i, path.clone(), stamp);
                 self.remember(&path);
@@ -616,12 +594,6 @@ impl App {
             Act::Reread => self.s.check_files(),
             Act::Draw => {
                 self.lib.data.draw = !self.lib.data.draw;
-                if !self.lib.data.draw {
-                    // a drawing on a file from elsewhere goes into its text when the pen stops drawing
-                    for t in 0..self.s.tabs.len() {
-                        self.place_drawing(t);
-                    }
-                }
                 let r = self.lib.save();
                 self.kept_setting(r);
             }
@@ -635,13 +607,10 @@ impl App {
                 if let Some(cv) = self.canvases.get_mut(&id) {
                     cv.forget();
                 }
-                let step = |sh: &mut ink::Sheet| if redo { sh.redo() } else { sh.undo() };
                 if let Some(sh) = self.s.tabs[i].sheet.as_mut() {
-                    if step(sh) {
+                    if if redo { sh.redo() } else { sh.undo() } {
                         self.s.ink_changed(i);
                     }
-                } else if let Some(sh) = self.sketches.get_mut(&id) {
-                    step(sh);
                 }
             }
             Act::Paper(p) => {
@@ -653,7 +622,6 @@ impl App {
                 }
             }
             Act::InsertPicture => self.pick_pictures(ctx),
-            Act::PlaceDrawing => self.place_drawing(i),
             Act::Sidebar => {
                 self.side.open = !self.side.open;
                 self.side.stale = true;
@@ -883,10 +851,11 @@ impl App {
             });
     }
 
-    /// A Markdown tab (or one shown formatted) has its views: formatted, source and both.
+    /// A Markdown or `.txt` tab (or one shown formatted) has its views: formatted (a `.txt` as its paragraphs, plain), source and
+    /// both.
     fn has_views(&self, i: usize) -> bool {
         let t = &self.s.tabs[i];
-        t.formatted || t.both || t.path.as_deref().is_some_and(page::is_markdown)
+        t.formatted || t.both || t.path.as_deref().is_some_and(mtzy::drawable)
     }
 
     fn menu_bar(&self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
@@ -1176,9 +1145,6 @@ impl App {
         self.pages.retain(|p| ids.contains(&p.id));
         self.twins.retain(|id, _| ids.contains(id));
         self.canvases.retain(|id, _| ids.contains(id));
-        // a drawing not on a page yet goes with its tab
-        let open: Vec<u64> = self.s.tabs.iter().map(|t| t.id).collect();
-        self.sketches.retain(|id, _| open.contains(id));
         let area = ui.available_rect_before_wrap();
         let mut rects = vec![];
         if let [one] = shown[..] {
@@ -1429,7 +1395,8 @@ impl App {
         if self.pages.iter().any(|p| (p.id, p.generation) == (id, generation)) {
             return;
         }
-        let (blocks, starts) = md::parse_mapped(&t.text);
+        let plain = t.path.as_deref().is_some_and(mtzy::is_plain);
+        let (blocks, starts) = md::parse_as(&t.text, plain);
         let marks = chars_at(&t.text, &starts);
         let hashes = ink::hashes_at(&t.text, &starts);
         self.pages.retain(|p| p.id != id);
@@ -1448,18 +1415,18 @@ impl App {
             finger: self.touches.finger,
             finger_draws: self.lib.data.finger,
             gesture: self.touches.gesture,
-            page: matches!(mode, InkMode::Page | InkMode::Sketch { page: true }),
         };
         let t = &mut self.s.tabs[i];
         let (id, front, generation) = (t.id, i == self.s.active, t.generation);
         let parsed = self.pages.iter().find(|p| p.id == id);
         let blocks = parsed.map(|p| p.blocks.as_slice()).unwrap_or_default();
-        // the page's ink, taken out while it is drawn on (a note's own, or a drawing not on a page yet)
-        let mut sheet = match mode {
-            InkMode::Off => None,
-            InkMode::Page => t.sheet.take(),
-            InkMode::Sketch { .. } => {
-                Some(self.sketches.remove(&id).unwrap_or_else(|| ink::Sheet::new(&system, page::BASE_SIZE, &t.text, generation)))
+        // the page's ink, taken out while it is drawn on (a new page for a note not drawn on yet, kept from its first drawing)
+        let plain = t.path.as_deref().is_some_and(mtzy::is_plain);
+        let mut sheet = match (mode, parsed) {
+            (InkMode::Off, _) => None,
+            (InkMode::Page, _) => t.sheet.take(),
+            (InkMode::Fresh, p) => {
+                Some(ink::Sheet::new(&system, page::BASE_SIZE, p.map(|p| p.hashes.clone()).unwrap_or_default(), generation, plain))
             }
         };
         if let (Some(sh), Some(p)) = (sheet.as_mut(), parsed) {
@@ -1467,23 +1434,19 @@ impl App {
         }
         let floats = sheet.as_ref().map(canvas::floats).unwrap_or_default();
         let own = sheet.as_ref().and_then(|sh| page::page_fonts(&ctx, &sh.font, &system));
-        let fixed = match (&sheet, input.page) {
-            (Some(sh), true) => Some(page::Fixed {
-                width: sh.width,
-                size: sh.size,
-                own: own.as_deref(),
-                floats: &floats,
-                min_height: canvas::extent(sh) + if input.draw { 360.0 } else { 24.0 },
-            }),
-            _ => None,
-        };
+        let fixed = sheet.as_ref().map(|sh| page::Fixed {
+            width: sh.width,
+            size: sh.size,
+            own: own.as_deref(),
+            floats: &floats,
+            min_height: canvas::extent(sh) + if input.draw { 360.0 } else { 24.0 },
+        });
         let (query, current, jump) = match &mut self.find {
             Some(f) if find => (f.query.clone(), f.current, std::mem::take(&mut f.jump)),
             // both views: the text's matches are marked on the page too, none of them current
             Some(f) if front => (f.query.clone(), usize::MAX, false),
             _ => (String::new(), 0, false),
         };
-        let assets = t.path.as_deref().map(library::assets_of);
         let look = page::Look {
             pal,
             zoom: self.s.font_size / DEFAULT_FONT_SIZE,
@@ -1501,7 +1464,7 @@ impl App {
         let has_ink = sheet.is_some();
         let mut ink_on = |ui: &mut egui::Ui, laid: &page::Laid| {
             if let Some(sh) = sheet.as_mut() {
-                outcome = canvas::show(ui, laid, sh, &mut cv, tools, input, pal, assets.as_deref());
+                outcome = canvas::show(ui, laid, sh, &mut cv, tools, input, pal);
             }
         };
         let overlay: Option<&mut page::Overlay> = if has_ink { Some(&mut ink_on) } else { None };
@@ -1516,13 +1479,10 @@ impl App {
                     self.s.ink_changed(i);
                 }
             }
-            // a note's first drawing: it is a page from now on, kept in its file
-            (InkMode::Sketch { page: true }, Some(sh)) if outcome.changed && !sh.is_empty() => {
+            // a note's first drawing: it is a page from now on, kept in its container
+            (InkMode::Fresh, Some(sh)) if outcome.changed && !sh.is_empty() => {
                 self.s.tabs[i].sheet = Some(sh);
                 self.s.ink_changed(i);
-            }
-            (InkMode::Sketch { .. }, Some(sh)) => {
-                self.sketches.insert(id, sh);
             }
             _ => {}
         }
@@ -1561,10 +1521,11 @@ impl App {
         out
     }
 
-    /// Tab `i` can be drawn on: a Markdown file (not a text file), shown formatted or as both views.
+    /// Tab `i` can be drawn on: a Markdown or `.txt` file (its drawing goes beside it), shown formatted or as both views, whose
+    /// container, if it has one, could be read.
     fn can_draw(&self, i: usize) -> bool {
         let t = &self.s.tabs[i];
-        (t.formatted || t.both) && t.path.as_deref().is_some_and(page::is_markdown)
+        (t.formatted || t.both) && t.ink_error.is_none() && t.path.as_deref().is_some_and(mtzy::drawable)
     }
 
     /// How tab `i`'s page is drawn on.
@@ -1574,14 +1535,11 @@ impl App {
             return InkMode::Off;
         }
         if t.sheet.is_some() {
-            return InkMode::Page;
-        }
-        let in_notes = t.path.as_deref().is_some_and(|p| self.lib.in_notes(p));
-        let drawn = self.sketches.get(&t.id).is_some_and(|s| !s.is_empty());
-        match (in_notes, self.lib.data.draw || drawn) {
-            (_, false) => InkMode::Off,
-            (true, true) => InkMode::Sketch { page: true },
-            (false, true) => InkMode::Sketch { page: false },
+            InkMode::Page
+        } else if self.lib.data.draw {
+            InkMode::Fresh
+        } else {
+            InkMode::Off
         }
     }
 
@@ -1591,7 +1549,7 @@ impl App {
         let t = &self.s.tabs[self.s.active];
         let editor = egui::Id::unique(("notes-editor", t.id));
         let shown = t.formatted || (t.both && ctx.memory(|m| m.focused()) != Some(editor));
-        shown && (t.sheet.is_some() || self.sketches.contains_key(&t.id))
+        shown && t.sheet.is_some()
     }
 
     /// The system's font family now (fontconfig's sans-serif, as Settings chose it).
@@ -1624,113 +1582,117 @@ impl App {
         });
     }
 
-    /// A picture put on tab `i`'s page at screen point `at` (else the middle of what is in view): copied into the note's assets
-    /// folder, then placed on the page in line (a note in the Notes folder becomes a page), or, on a file from elsewhere, linked
-    /// from its text after the block it was put on.
+    /// A picture put on tab `i`'s page at screen point `at` (else the middle of what is in view): its bytes kept with the page
+    /// (they go into its container's `pictures/`), placed in line under the block it was put on; the note becomes a page.
     fn add_picture(&mut self, i: usize, from: PictureFrom, at: Option<egui::Pos2>) {
         let Some(note) = self.s.tabs[i].path.clone() else { return };
-        let id = self.s.tabs[i].id;
-        let assets = library::assets_of(&note);
-        let made = std::fs::create_dir_all(&assets).map_err(|e| e.to_string()).and_then(|()| match &from {
-            PictureFrom::File(src) => {
-                let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "picture".into());
-                let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-                let dest = library::unique_plain(&assets, &stem, &ext);
-                std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
-                Ok(dest)
-            }
-            PictureFrom::Pasted(img) => {
-                let dest = library::unique_plain(&assets, "pasted", "png");
-                let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-                let [w, h] = img.resolution();
-                image::save_buffer(&dest, &bytes, w as u32, h as u32, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())?;
-                Ok(dest)
-            }
-        });
-        let dest = match made {
-            Ok(d) => d,
-            Err(e) => return self.say(format!("The picture could not be put on the page: {e}")),
-        };
-        let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let cv = self.canvases.get(&id);
-        let point =
-            at.and_then(|p| cv.and_then(|c| c.page_point(p))).or_else(|| cv.and_then(|c| c.view_center())).unwrap_or(egui::Pos2::ZERO);
-        let text_now = self.s.tabs[i].text.clone();
-        let generation = self.s.tabs[i].generation;
-        if self.s.tabs[i].sheet.is_some() || self.lib.in_notes(&note) {
-            let system = self.system_font();
-            let mut sheet = match self.s.tabs[i].sheet.take() {
-                Some(sh) => sh,
-                None => self.sketches.remove(&id).unwrap_or_else(|| ink::Sheet::new(&system, page::BASE_SIZE, &text_now, generation)),
-            };
-            sheet.sync(&text_now, generation);
-            let natural = picture_size(&dest);
-            let fit = (sheet.width * 0.6 / natural.x).min(1.0);
-            let (anchor, _) = sheet.anchor_at(point.y).map_or((None, 0.0), |(a, t)| (Some(a), t));
-            sheet.checkpoint();
-            sheet.ink.pictures.push(ink::Picture {
-                file: name,
-                anchor,
-                at: egui::pos2(if anchor.is_some() { point.x.max(0.0) } else { 0.0 }, if anchor.is_some() { 0.0 } else { point.y }),
-                size: natural * fit,
-                place: if anchor.is_some() { ink::Place::Inline } else { ink::Place::Front },
-            });
-            self.s.tabs[i].sheet = Some(sheet);
-            self.s.ink_changed(i);
-        } else {
-            let k = self.sketches.get(&id).and_then(|sh| sh.anchor_at(point.y).and_then(|(a, _)| sh.index_of(a)));
-            let link = format!("![{}]({})", name, library::relative_link(&assets, Path::new(&name)));
-            self.s.set_text(i, insert_after_block(&text_now, k, &link));
-        }
-    }
-
-    /// The drawing on tab `i` (a Markdown file from outside the Notes folder) put into its text: an SVG picture in its assets
-    /// folder, linked between the blocks, after the one the drawing begins in; the drawing is then cleared.
-    fn place_drawing(&mut self, i: usize) {
-        let id = self.s.tabs[i].id;
-        let Some(note) = self.s.tabs[i].path.clone() else { return };
-        if self.s.tabs[i].sheet.is_some() || self.lib.in_notes(&note) {
-            return;
-        }
-        let Some(sh) = self.sketches.get(&id).filter(|sh| !sh.is_empty()) else { return };
-        // The picture is shown by other Markdown viewers, mostly on white: the text colour is the light theme's (dark ink),
-        // even when the drawing was made in dark mode.
-        let text_colour = theme::palette_for(false, self.accent).text;
-        let strokes: Vec<(&ink::Stroke, f32)> = sh.ink.strokes.iter().map(|s| (&**s, sh.origin(s.anchor))).collect();
-        let labels: Vec<(&ink::Label, f32)> = sh.ink.labels.iter().map(|l| (l, sh.origin(l.anchor))).collect();
-        let top = strokes.iter().map(|(s, o)| s.bbox().min.y + o).chain(labels.iter().map(|(l, o)| l.at.y + o)).fold(f32::MAX, f32::min);
-        let Some(svg) = ink::svg(&strokes, &labels, text_colour) else { return };
-        let k = sh.anchor_at(top).and_then(|(a, _)| sh.index_of(a));
-        let assets = library::assets_of(&note);
-        let dest = library::unique_plain(&assets, "drawing", "svg");
-        if let Err(e) = std::fs::create_dir_all(&assets).and_then(|()| std::fs::write(&dest, svg)) {
-            return self.say(format!("The drawing could not be kept: {e}"));
-        }
-        let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let link = format!("![Drawing]({})", library::relative_link(&assets, Path::new(&name)));
-        let text = insert_after_block(&self.s.tabs[i].text, k, &link);
-        self.s.set_text(i, text);
-        self.sketches.remove(&id);
-        self.say(format!("The drawing is in the text as {name} (Ctrl+S saves the file)"));
-    }
-
-    /// The drawing tools, under the menus of a Markdown tab shown formatted: the Draw switch, and while it is on the tools,
-    /// widths, colours, the ruler, Undo and Redo, the paper (on a page), pictures, and Place drawing (on a file from elsewhere).
-    /// Only what applies shows.
-    fn draw_bar(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
-        let i = self.s.active;
         if !self.can_draw(i) {
             return;
         }
+        let read = match &from {
+            PictureFrom::File(src) => {
+                let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                match std::fs::metadata(src) {
+                    Ok(m) if m.len() > MAX_PICTURE => Err(format!("it is over {} MB", MAX_PICTURE >> 20)),
+                    _ => std::fs::read(src).map(|b| (stem, ext, b)).map_err(|e| e.to_string()),
+                }
+            }
+            PictureFrom::Pasted(img) => {
+                let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                let [w, h] = img.resolution();
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::write_buffer_with_format(
+                    &mut png,
+                    &bytes,
+                    w as u32,
+                    h as u32,
+                    image::ExtendedColorType::Rgba8,
+                    image::ImageFormat::Png,
+                )
+                .map(|()| ("pasted".to_string(), "png".to_string(), png.into_inner()))
+                .map_err(|e| e.to_string())
+            }
+        };
+        let (stem, ext, bytes) = match read {
+            Ok(r) => r,
+            Err(e) => return self.say(format!("The picture could not be put on the page: {e}")),
+        };
+        let id = self.s.tabs[i].id;
+        let cv = self.canvases.get(&id);
+        let point =
+            at.and_then(|p| cv.and_then(|c| c.page_point(p))).or_else(|| cv.and_then(|c| c.view_center())).unwrap_or(egui::Pos2::ZERO);
+        let (generation, plain) = (self.s.tabs[i].generation, mtzy::is_plain(&note));
+        let system = self.system_font();
+        let t = &mut self.s.tabs[i];
+        let mut sheet = t
+            .sheet
+            .take()
+            .unwrap_or_else(|| ink::Sheet::new(&system, page::BASE_SIZE, ink::block_hashes(&t.text, plain), generation, plain));
+        sheet.sync(&t.text, generation);
+        let natural = picture_size(&ext, &bytes);
+        let fit = (sheet.width * 0.6 / natural.x).min(1.0);
+        let (anchor, _) = sheet.anchor_at(point.y).map_or((None, 0.0), |(a, t)| (Some(a), t));
+        let name = sheet.add_file(&stem, &ext, bytes);
+        sheet.checkpoint();
+        sheet.ink.pictures.push(ink::Picture {
+            file: name,
+            anchor,
+            at: egui::pos2(if anchor.is_some() { point.x.max(0.0) } else { 0.0 }, if anchor.is_some() { 0.0 } else { point.y }),
+            size: natural * fit,
+            place: if anchor.is_some() { ink::Place::Inline } else { ink::Place::Front },
+        });
+        t.sheet = Some(sheet);
+        self.s.ink_changed(i);
+    }
+
+    /// The pages whose ink changed (only tab `only`, if given) written to their containers beside their notes: made at the
+    /// first drawing, written again as it is drawn, and removed once nothing is left on the page. A container that cannot be
+    /// read is never written over: the tab stops drawing and says why.
+    pub(crate) fn keep_pages(&mut self, only: Option<usize>) {
+        for i in 0..self.s.tabs.len() {
+            if only.is_some_and(|o| o != i) || !self.s.tabs[i].ink_unsaved {
+                continue;
+            }
+            let t = &mut self.s.tabs[i];
+            t.ink_unsaved = false;
+            let (Some(note), Some(sheet)) = (t.path.clone(), t.sheet.as_mut()) else { continue };
+            let kept = match mtzy::find(&note) {
+                mtzy::Found::Damaged { path, why, .. } => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let e = format!("The drawing in {name} could not be read ({why}); it is left as it is, and this note is not drawn on");
+                    t.ink_error = Some(e.clone());
+                    Err(e)
+                }
+                mtzy::Found::Ours(c) if sheet.is_empty() => std::fs::remove_file(&c).map_err(|e| e.to_string()),
+                mtzy::Found::Missing { .. } if sheet.is_empty() => Ok(()),
+                mtzy::Found::Ours(c) | mtzy::Found::Missing { create: c } => mtzy::write(&c, &note, sheet, &t.text, t.generation),
+            };
+            if let Err(e) = kept {
+                self.say(format!("The drawing could not be kept: {e}"));
+            }
+        }
+    }
+
+    /// The drawing tools, under the menus of a Markdown or `.txt` tab shown formatted: the Draw switch, and while it is on the
+    /// tools, widths, colours, the ruler, Undo and Redo, the paper (on a page) and pictures. Only what applies shows. A note
+    /// whose container could not be read shows why instead.
+    fn draw_bar(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+        let i = self.s.active;
         let t = &self.s.tabs[i];
+        if let Some(e) = t.ink_error.as_ref().filter(|_| t.formatted || t.both) {
+            egui::Panel::top("draw-tools").frame(Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(8, 5))).show(ui, |ui| {
+                ui.label(RichText::new(e).color(pal.dim));
+            });
+            return;
+        }
+        if !self.can_draw(i) {
+            return;
+        }
         let (id, draw) = (t.id, self.lib.data.draw);
         let page = t.sheet.as_ref();
-        let sketch = self.sketches.get(&id);
-        let outside = page.is_none() && !t.path.as_deref().is_some_and(|p| self.lib.in_notes(p));
-        let ink = page.or(sketch);
-        let (undo, redo) = (ink.is_some_and(|s| s.can_undo()), ink.is_some_and(|s| s.can_redo()));
+        let (undo, redo) = (page.is_some_and(|s| s.can_undo()), page.is_some_and(|s| s.can_redo()));
         let paper = page.map(|s| s.paper);
-        let drawn = outside && sketch.is_some_and(|s| !s.is_empty());
         let middle = self.canvases.get(&id).and_then(|c| c.view_center());
         let tools = &mut self.tools;
         egui::Panel::top("draw-tools").frame(Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(8, 3))).show(ui, |ui| {
@@ -1813,9 +1775,6 @@ impl App {
                 if ui.button("Picture…").on_hover_text("Put a picture on the page (or drop one on it, or paste one)").clicked() {
                     acts.push(Act::InsertPicture);
                 }
-                if drawn && ui.button("Place drawing").on_hover_text("Put the drawing into the text as an SVG picture").clicked() {
-                    acts.push(Act::PlaceDrawing);
-                }
             });
         });
     }
@@ -1842,6 +1801,7 @@ impl App {
             if now >= due {
                 // the notes in the Notes folder go to their files with the same beat
                 self.keep_notes(false, None);
+                self.keep_pages(None);
                 self.saver.send(self.s.take_job());
                 self.pending_since = None;
             } else {
@@ -1885,11 +1845,8 @@ impl eframe::App for App {
 
     /// Closing the window never asks: the tabs are written as they are (a closed tab's Undo ends with the window).
     fn on_exit(&mut self) {
-        // a drawing on a file from elsewhere is kept in its text (the tab keeps it unsaved, as any edit)
-        for i in 0..self.s.tabs.len() {
-            self.place_drawing(i);
-        }
         self.keep_notes(true, None);
+        self.keep_pages(None);
         self.s.finish_close();
         if self.s.needs_write() {
             self.saver.send(self.s.take_job());
@@ -2068,18 +2025,22 @@ fn short(s: &str, n: usize) -> String {
     t
 }
 
-/// A picture file's own size (points), to put it on a page at; a guess when it cannot be read.
-fn picture_size(p: &Path) -> egui::Vec2 {
-    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+/// A picture's own size (points) from its bytes (`ext`: its file's ending), to put it on a page at; a guess when it cannot be
+/// read.
+fn picture_size(ext: &str, bytes: &[u8]) -> egui::Vec2 {
     let found = if ext == "svg" {
-        std::fs::read_to_string(p).ok().and_then(|t| {
+        std::str::from_utf8(bytes).ok().and_then(|t| {
             let tag = &t[t.find("<svg")?..];
             let tag = &tag[..tag.find('>')?];
             let num = |n: &str| md::attr(tag, n)?.trim_end_matches("px").parse::<f32>().ok();
             Some((num("width")?, num("height")?))
         })
     } else {
-        image::image_dimensions(p).ok().map(|(w, h)| (w as f32, h as f32))
+        image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok())
+            .map(|(w, h)| (w as f32, h as f32))
     };
     match found {
         Some((w, h)) if w > 0.0 && h > 0.0 => vec2(w, h),
@@ -2935,22 +2896,37 @@ mod tests {
     /// The screen point `dx` in from the page's left and `dy` below the top of top-level block `k` (as last laid out).
     fn over_block(app: &App, k: usize, dx: f32, dy: f32) -> egui::Pos2 {
         let t = &app.s.tabs[app.s.active];
-        let sheet = t.sheet.as_ref().or(app.sketches.get(&t.id)).expect("the page's ink");
+        let sheet = t.sheet.as_ref().expect("the page's ink");
         let top = sheet.top_of(sheet.ids()[k]).expect("laid out");
         let (col, s, _) = app.canvases[&t.id].view.unwrap();
         col.min + vec2(dx, top + dy) * s
     }
 
-    /// A map drawn over a note's paragraph: the note becomes a page, its file keeps its text as Markdown with the ink in the
-    /// hidden block after it, and the ink stays on its paragraph after one is added above it, and after the file is read again.
+    /// The screen point `dx` in and `dy` down from the page's top-left corner (a page not drawn on yet has no ink to ask).
+    fn on_page(app: &App, dx: f32, dy: f32) -> egui::Pos2 {
+        let t = &app.s.tabs[app.s.active];
+        let (col, s, _) = app.canvases[&t.id].view.unwrap();
+        col.min + vec2(dx, dy) * s
+    }
+
+    /// A map drawn over a note's paragraph: the note becomes a page, kept in `map.mtzy` beside it while its file stays the same
+    /// to the byte; the ink stays on its paragraph after another program added one above it and the file was read again, and
+    /// after Notes starts again; when the last stroke goes, so does the container.
     #[test]
     fn ink_stays_on_its_paragraph_through_an_edit_and_a_reload() {
         let d = Scratch::new("ink-paragraph");
         let ctx = egui::Context::default();
         let note = d.0.join("Notes/map.md");
+        let container = d.0.join("Notes/map.mtzy");
         let text = "# Map\n\nThe river runs here.\n\nThe bridge is here.\n";
         let mut app = drawing(&d, &ctx, &note, text);
         assert!(app.s.tabs[0].sheet.is_none(), "not a page before a drawing");
+        assert!(!container.exists());
+        // a first stroke makes the page (taken back, so the blocks can be aimed at)
+        let a = on_page(&app, 10.0, 2.0);
+        pen_stroke(&ctx, &mut app, &[a, a + vec2(10.0, 0.0)]);
+        app.act(&ctx, Act::InkUndo(false), Instant::now());
+        frame(&ctx, &mut app, vec![]);
         let a = over_block(&app, 2, 10.0, 4.0);
         pen_stroke(&ctx, &mut app, &[a, a + vec2(60.0, 2.0), a + vec2(140.0, -3.0), a + vec2(200.0, 0.0)]);
         let sheet = app.s.tabs[0].sheet.as_ref().expect("a page now");
@@ -2958,32 +2934,42 @@ mod tests {
         let anchor = sheet.ink.strokes[0].anchor.unwrap();
         assert_eq!(sheet.index_of(anchor), Some(2), "on the bridge's paragraph");
         let old_top = sheet.top_of(anchor).unwrap();
+        assert!(!app.s.tabs[0].unsaved(), "drawing is not an edit of the text");
         app.keep_notes(false, None);
-        let file = std::fs::read_to_string(&note).unwrap();
-        assert!(file.starts_with(text) && file.contains("<!-- yggdrasil-notes page v1"), "{file}");
-        assert_eq!(md::parse(&file), md::parse(text), "a Markdown viewer shows the text alone");
+        app.keep_pages(None);
+        assert_eq!(std::fs::read(&note).unwrap(), text.as_bytes(), "the text file untouched, byte for byte");
+        assert_eq!(mtzy::read(&container, &note).unwrap().ink.strokes.len(), 1, "the ink in map.mtzy");
 
-        // a paragraph added above, in the text
-        app.act(&ctx, Act::ToggleBoth, Instant::now());
+        // another program adds a paragraph above; Notes reads the file again (it comes to the front, or F5)
         let edited = "# Map\n\nA new paragraph above, long enough to take a line or two of its own on the page.\n\nThe river runs here.\n\nThe bridge is here.\n";
-        app.s.set_text(0, edited.into());
+        std::fs::write(&note, edited).unwrap();
+        app.s.check_files();
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.s.tabs[0].text, edited);
         let sheet = app.s.tabs[0].sheet.as_ref().unwrap();
         let anchor = sheet.ink.strokes[0].anchor.unwrap();
         assert_eq!(sheet.index_of(anchor), Some(3), "still the bridge's");
         assert!(sheet.top_of(anchor).unwrap() > old_top + 10.0, "moved down with it");
 
-        // written and read again
-        app.keep_notes(false, None);
+        // the same when Notes starts again with the text changed meanwhile
+        let later = format!("# Map\n\nOne more.\n\n{}", &edited[7..]);
+        std::fs::write(&note, &later).unwrap();
         let mut s = Session::restore(d.store().load());
         s.open(&note).unwrap();
         let t = &mut s.tabs[s.active];
-        assert_eq!(t.text, edited);
-        let (text, generation) = (t.text.clone(), t.generation);
+        assert_eq!(t.text, later);
+        let (txt, generation) = (t.text.clone(), t.generation);
         let sheet = t.sheet.as_mut().expect("the page comes back");
-        sheet.sync(&text, generation);
-        assert_eq!(sheet.index_of(sheet.ink.strokes[0].anchor.unwrap()), Some(3));
+        sheet.sync(&txt, generation);
+        assert_eq!(sheet.index_of(sheet.ink.strokes[0].anchor.unwrap()), Some(4));
+
+        // the last stroke taken back: the container goes
+        app.act(&ctx, Act::InkUndo(false), Instant::now());
+        assert!(app.s.tabs[0].sheet.as_ref().unwrap().is_empty());
+        app.keep_pages(None);
+        assert!(!container.exists(), "nothing drawn, no container");
+        assert_eq!(std::fs::read(&note).unwrap(), later.as_bytes());
     }
 
     /// With "Draw with finger" off a finger on the page scrolls and leaves no mark; on, it draws.
@@ -2994,12 +2980,12 @@ mod tests {
         let note = d.0.join("Notes/plan.md");
         let mut app = drawing(&d, &ctx, &note, "# Plan\n\nThe garden.\n");
         assert!(!app.lib.data.finger, "off by default");
-        let a = over_block(&app, 1, 10.0, 4.0);
+        let a = on_page(&app, 10.0, 40.0);
         let path = [a, a + vec2(50.0, 30.0), a + vec2(120.0, 40.0)];
         finger_stroke(&ctx, &mut app, 1, &path);
         let id = app.s.tabs[0].id;
-        assert!(app.s.tabs[0].sheet.is_none(), "no page made");
-        assert!(app.sketches.get(&id).is_none_or(|s| s.is_empty()), "no mark");
+        assert!(app.s.tabs[0].sheet.is_none(), "no page made, no mark");
+        let _ = id;
         pen_stroke(&ctx, &mut app, &path);
         assert_eq!(app.s.tabs[0].sheet.as_ref().unwrap().ink.strokes.len(), 1, "the pen draws");
         app.act(&ctx, Act::Finger, Instant::now());
@@ -3022,43 +3008,75 @@ mod tests {
         assert!(last.bbox().height() < 5.0, "the palm did not pull the line: {:?}", last.bbox());
     }
 
-    /// A Markdown file from outside the Notes folder never becomes a page: its drawing goes into its text as an SVG picture
-    /// between paragraphs, in its assets folder, and its file never gets the hidden block. A text file has no Draw switch.
+    /// Any Markdown or text file, inside the Notes folder or not, gets its own container at its first drawing; its text file
+    /// stays as it was (no Ctrl+S waiting). A `.txt` is drawn on as its paragraphs. A note whose container cannot be read opens
+    /// as its text with a word why, cannot be drawn on, and its container is not written over. Opening a container opens its
+    /// note.
     #[test]
-    fn a_file_from_elsewhere_gets_its_drawing_as_an_svg_picture() {
-        let d = Scratch::new("ink-outside");
+    fn a_file_anywhere_gets_a_container_and_keeps_its_text() {
+        let d = Scratch::new("ink-anywhere");
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let readme = d.0.join("repo/README.md");
-        let mut app = drawing(&d, &ctx, &readme, "# Readme\n\nOne.\n\nTwo.\n");
-        let a = over_block(&app, 1, 10.0, 2.0);
+        let text = "# Readme\n\nOne.\n\nTwo.\n";
+        let mut app = drawing(&d, &ctx, &readme, text);
+        let a = on_page(&app, 10.0, 40.0);
         pen_stroke(&ctx, &mut app, &[a, a + vec2(40.0, 20.0), a + vec2(90.0, 0.0)]);
-        let id = app.s.tabs[0].id;
-        assert!(app.s.tabs[0].sheet.is_none(), "never a page");
-        assert_eq!(app.sketches[&id].ink.strokes.len(), 1);
+        assert_eq!(app.s.tabs[0].sheet.as_ref().expect("a page now").ink.strokes.len(), 1);
+        assert!(!app.s.tabs[0].unsaved(), "nothing waits for Ctrl+S");
         let out = frame(&ctx, &mut app, vec![]);
-        assert!(names(&out).contains("Place drawing"));
-        // the Draw switch off: the drawing goes into the text
-        frame(&ctx, &mut app, vec![key(Key::D, Modifiers::COMMAND | Modifiers::SHIFT)]);
-        assert!(!app.lib.data.draw);
-        assert_eq!(app.s.tabs[0].text, "# Readme\n\nOne.\n\n![Drawing](README.assets/drawing.svg)\n\nTwo.\n");
-        let svg = std::fs::read_to_string(d.0.join("repo/README.assets/drawing.svg")).unwrap();
-        assert!(svg.starts_with("<svg") && svg.contains("<path"), "{svg}");
-        assert!(!app.sketches.contains_key(&id));
-        assert!(app.s.tabs[0].unsaved(), "a file from elsewhere keeps Ctrl+S");
-        app.act(&ctx, Act::Save, Instant::now());
-        let file = std::fs::read_to_string(&readme).unwrap();
-        assert!(!file.contains("yggdrasil-notes page"), "{file}");
-        // a text file: no drawing at all
+        assert!(!names(&out).contains("Place drawing"));
+        app.keep_pages(None);
+        assert_eq!(std::fs::read(&readme).unwrap(), text.as_bytes());
+        assert_eq!(mtzy::manifest(&d.0.join("repo/README.mtzy")).unwrap().text, "README.md");
+        assert!(!d.0.join("repo/README.assets").exists());
+
+        // a text file: its page is its paragraphs, and it is drawn on the same way
         let txt = d.0.join("list.txt");
-        std::fs::write(&txt, "milk").unwrap();
+        let list = "milk\n# eggs\n\nflour\n";
+        std::fs::write(&txt, list).unwrap();
         app.open(&txt);
-        app.lib.data.draw = true;
         let i = app.s.active;
-        app.s.toggle_formatted(i);
-        assert!(!app.can_draw(i) && app.ink_mode(i) == InkMode::Off);
+        assert!(!app.s.tabs[i].formatted, "a text file opens as its text");
+        app.act(&ctx, Act::ToggleView, Instant::now());
+        frame(&ctx, &mut app, vec![]);
         let out = frame(&ctx, &mut app, vec![]);
-        assert!(!names(&out).contains("Draw"), "hidden on a text file");
+        assert!(app.can_draw(i) && names(&out).contains("Draw"));
+        assert_eq!(app.pages.iter().find(|p| p.id == app.s.tabs[i].id).unwrap().blocks.len(), 2, "two paragraphs, no heading");
+        let a = on_page(&app, 10.0, 10.0);
+        pen_stroke(&ctx, &mut app, &[a, a + vec2(40.0, 20.0)]);
+        app.keep_pages(None);
+        assert_eq!(std::fs::read(&txt).unwrap(), list.as_bytes());
+        let sheet = mtzy::read(&d.0.join("list.mtzy"), &txt).unwrap();
+        assert!(sheet.plain && sheet.ink.strokes.len() == 1);
+        // the container opened from elsewhere (Minos, a second start): its note comes to the front
+        app.act(&ctx, Act::Activate(0), Instant::now());
+        app.open(&d.0.join("list.mtzy"));
+        assert_eq!(app.s.tabs[app.s.active].path.as_deref(), Some(txt.as_path()));
+
+        // a damaged container: the text opens, the bar says why, no Draw, and the container is left as it was
+        let other = d.0.join("other.md");
+        std::fs::write(&other, "# Other\n\nWords.\n").unwrap();
+        std::fs::write(d.0.join("other.mtzy"), b"PK damaged").unwrap();
+        app.open(&other);
+        let i = app.s.active;
+        assert_eq!(app.s.tabs[i].text, "# Other\n\nWords.\n");
+        assert!(app.s.tabs[i].sheet.is_none() && !app.can_draw(i) && app.ink_mode(i) == InkMode::Off);
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(!names(&out).contains("Draw"));
+        let said: String = out
+            .platform_output
+            .accesskit_update
+            .iter()
+            .flat_map(|u| u.nodes.iter())
+            .filter_map(|(_, n)| n.value().or(n.label()).map(str::to_string))
+            .collect();
+        assert!(said.contains("other.mtzy could not be read"), "{said}");
+        pen_stroke(&ctx, &mut app, &[egui::pos2(500.0, 300.0), egui::pos2(560.0, 330.0)]);
+        app.keep_pages(None);
+        assert_eq!(std::fs::read(d.0.join("other.mtzy")).unwrap(), b"PK damaged");
+        assert!(app.s.tabs[i].sheet.is_none());
     }
 
     /// The drawing tools are named for screen readers, and only those that apply show: no paper before a page, Undo once there
@@ -3100,10 +3118,10 @@ mod tests {
         ] {
             assert!(n.contains(want), "{want} missing from {n:?}");
         }
-        for not in ["Undo", "Grid", "Whole strokes", "Place drawing"] {
+        for not in ["Undo", "Grid", "Whole strokes"] {
             assert!(!n.contains(not), "{not} shows before it applies");
         }
-        let a = over_block(&app, 1, 10.0, 2.0);
+        let a = on_page(&app, 10.0, 40.0);
         pen_stroke(&ctx, &mut app, &[a, a + vec2(40.0, 20.0)]);
         app.tools.tool = canvas::Tool::Eraser;
         frame(&ctx, &mut app, vec![]);
@@ -3133,7 +3151,7 @@ mod tests {
         let ctx = egui::Context::default();
         let note = d.0.join("Notes/l.md");
         let mut app = drawing(&d, &ctx, &note, "# L\n\nText.\n");
-        let a = over_block(&app, 1, 40.0, 4.0);
+        let a = on_page(&app, 40.0, 40.0);
         pen_stroke(&ctx, &mut app, &[a, a + vec2(30.0, 10.0), a + vec2(60.0, 0.0)]);
         pen_stroke(&ctx, &mut app, &[a + vec2(300.0, 0.0), a + vec2(340.0, 10.0)]);
         app.tools.tool = canvas::Tool::Lasso;
@@ -3149,8 +3167,8 @@ mod tests {
         assert_eq!(app.s.tabs[0].sheet.as_ref().unwrap().ink.strokes.len(), 2);
     }
 
-    /// A picture put on a note goes into its assets folder and on the page in line (the note a page now, the picture in its
-    /// hidden block), its place can be changed, and a label written with the Text tool is kept.
+    /// A picture put on a note goes on the page in line (the note a page now) and into its container's `pictures/` (no
+    /// `Name.assets` folder is made); its place can be changed; a label written with the Text tool is kept.
     #[test]
     fn pictures_and_labels_go_on_the_page() {
         let d = Scratch::new("ink-pictures");
@@ -3159,10 +3177,15 @@ mod tests {
         let mut app = drawing(&d, &ctx, &note, "# Trip\n\nDay one.\n\nDay two.\n");
         let png = d.0.join("photo.png");
         image::save_buffer(&png, &[200u8; 4 * 40 * 20], 40, 20, image::ExtendedColorType::Rgba8).unwrap();
+        // the page is made by a first stroke, then taken back, so the blocks are laid out to aim at
+        let a = on_page(&app, 10.0, 2.0);
+        pen_stroke(&ctx, &mut app, &[a, a + vec2(20.0, 0.0)]);
+        app.act(&ctx, Act::InkUndo(false), Instant::now());
+        frame(&ctx, &mut app, vec![]);
         let before = over_block(&app, 2, 0.0, 0.0);
         let at = over_block(&app, 1, 10.0, 2.0);
         app.add_picture(0, PictureFrom::File(png), Some(at));
-        assert!(d.0.join("Notes/trip.assets/photo.png").is_file(), "copied into the assets folder");
+        assert!(!d.0.join("Notes/trip.assets").exists(), "no assets folder");
         let sheet = app.s.tabs[0].sheet.as_ref().expect("a page now");
         let pic = &sheet.ink.pictures[0];
         assert_eq!((pic.file.as_str(), pic.place, pic.size), ("photo.png", ink::Place::Inline, vec2(40.0, 20.0)));
@@ -3171,10 +3194,12 @@ mod tests {
         frame(&ctx, &mut app, vec![]);
         assert!(over_block(&app, 2, 0.0, 0.0).y >= before.y + 19.0, "the text below makes room for it");
         app.s.tabs[0].sheet.as_mut().unwrap().ink.pictures[0].place = ink::Place::Right;
+        app.s.ink_changed(0);
         frame(&ctx, &mut app, vec![]);
-        app.keep_notes(false, None);
-        let file = std::fs::read_to_string(&note).unwrap();
-        assert!(file.contains("\"f\":\"photo.png\"") && file.contains("\"m\":\"right\""), "{file}");
+        app.keep_pages(None);
+        let back = mtzy::read(&d.0.join("Notes/trip.mtzy"), &note).unwrap();
+        assert_eq!(back.ink.pictures[0].place, ink::Place::Right);
+        assert_eq!(&*back.files["photo.png"], &std::fs::read(d.0.join("photo.png")).unwrap()[..], "the picture's bytes inside");
         // a label: a tap with the Text tool, typed, Enter
         app.tools.tool = canvas::Tool::Text;
         let at = over_block(&app, 2, 200.0, 0.0);
@@ -3191,9 +3216,6 @@ mod tests {
 
     #[test]
     fn helpers() {
-        assert_eq!(insert_after_block("# A\n\nOne.\n\nTwo.\n", Some(0), "![x](y)"), "# A\n\n![x](y)\n\nOne.\n\nTwo.\n");
-        assert_eq!(insert_after_block("# A\n\nOne.", Some(1), "![x](y)"), "# A\n\nOne.\n\n![x](y)\n");
-        assert_eq!(insert_after_block("One.", None, "![x](y)"), "![x](y)\n\nOne.");
         assert_eq!(line_col("ab\ncd\n", 4), (2, 2));
         assert_eq!(line_col("", 0), (1, 1));
         assert_eq!(group(1234567), "1,234,567");

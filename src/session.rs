@@ -7,6 +7,7 @@ pub use crate::cache::Split;
 use crate::cache::{Entry, Index, Job, Loaded, Stamp};
 use crate::files;
 use crate::ink;
+use crate::mtzy;
 use crate::page;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -54,8 +55,12 @@ pub struct Tab {
     pub both: bool,
     /// In the right-hand group of a split window.
     pub right: bool,
-    /// A page (ink.rs): its look, ink and pictures, kept in the file after the text (`text` is the text alone).
+    /// A page (ink.rs): its look, ink and pictures, kept beside the file in its `Name.mtzy` (mtzy.rs), never in the text.
     pub sheet: Option<ink::Sheet>,
+    /// The page's ink changed since it was last written to its container.
+    pub ink_unsaved: bool,
+    /// The note's container could not be read (why, in words): it is left as it is, and the note is not drawn on.
+    pub ink_error: Option<String>,
     /// The text changed since it was last given to the cache.
     unwritten: bool,
 }
@@ -87,21 +92,29 @@ impl Tab {
         self.path.is_none() && self.text.is_empty()
     }
 
-    /// What its file holds: the text, and a page's hidden block after it.
-    pub fn file_text(&mut self) -> String {
-        match &mut self.sheet {
-            Some(sh) => ink::join(&self.text, &sh.encode(&self.text, self.generation)),
-            None => self.text.clone(),
+    /// The page read again from its container when the tab has none (its file read again, or the container was put right);
+    /// a page the tab has is newer than its container (it is written as drawn) and stays.
+    fn reload_ink(&mut self) {
+        if self.sheet.is_none() {
+            (self.sheet, self.ink_error) = load_ink(self.path.as_deref());
         }
     }
 }
 
-/// A file's text as a tab holds it: a Markdown file's page (its hidden block) taken off into a sheet.
-fn load(path: Option<&Path>, text: String) -> (String, Option<ink::Sheet>) {
-    if path.is_some_and(page::is_markdown) {
-        ink::split(&text)
-    } else {
-        (text, None)
+/// The page of the note at `path` from its container (`Name.mtzy`), if it has one; or why its container cannot be read.
+pub fn load_ink(path: Option<&Path>) -> (Option<ink::Sheet>, Option<String>) {
+    let Some(note) = path.filter(|p| mtzy::drawable(p)) else { return (None, None) };
+    let unreadable = |c: &Path, why: &str| {
+        let name = c.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Some(format!("The drawing in {name} could not be read ({why}); it is left as it is, and this note is not drawn on"))
+    };
+    match mtzy::find(note) {
+        mtzy::Found::Missing { .. } => (None, None),
+        mtzy::Found::Ours(c) => match mtzy::read(&c, note) {
+            Ok(sh) => (Some(sh), None),
+            Err(why) => (None, unreadable(&c, &why)),
+        },
+        mtzy::Found::Damaged { path, why, .. } => (None, unreadable(&path, &why)),
     }
 }
 
@@ -158,7 +171,7 @@ impl Session {
                 },
             };
             let formatted = e.formatted.unwrap_or_else(|| e.path.as_deref().is_some_and(page::is_markdown));
-            let (text, sheet) = load(e.path.as_deref(), text);
+            let (sheet, ink_error) = load_ink(e.path.as_deref());
             s.tabs.push(Tab {
                 id: e.id,
                 formatted: formatted && !e.both,
@@ -175,6 +188,7 @@ impl Session {
                 restore_view: true,
                 unwritten,
                 sheet,
+                ink_error,
                 ..Tab::default()
             });
         }
@@ -327,6 +341,14 @@ impl Session {
     /// `path` in a tab: the tab that already has it comes to the front, else a new tab in the group in front (in place of an empty
     /// untitled one in front, as Notepad does). A file that is not there yet opens empty and is made when the tab is saved.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
+        // a page's container opens the note it belongs to
+        let note;
+        let path = if mtzy::is_container(path) {
+            note = mtzy::note_of(path)?;
+            note.as_path()
+        } else {
+            path
+        };
         if path.to_str().is_none() {
             return Err(format!("{}: Notes cannot keep a file name that is not UTF-8", path.display()));
         }
@@ -340,8 +362,11 @@ impl Session {
         if path.exists() {
             let r = files::read(path)?;
             (tab.crlf, tab.bom, tab.stamp) = (r.crlf, r.bom, r.stamp);
-            (tab.text, tab.sheet) = load(Some(path), r.text);
+            tab.text = r.text;
         }
+        (tab.sheet, tab.ink_error) = load_ink(Some(path));
+        // a text file drawn on opens on its page, as a Markdown one does
+        tab.formatted |= tab.sheet.is_some();
         tab.id = self.take_id();
         tab.right = self.tabs[self.active].right;
         if self.tabs[self.active].blank() {
@@ -473,17 +498,10 @@ impl Session {
         self.edited(i);
     }
 
-    /// Tab `i`'s ink changed (its text did not): to be written, to its file too.
+    /// Tab `i`'s ink changed (its text did not): its container is to be written (its text file is not touched).
     pub fn ink_changed(&mut self, i: usize) {
-        let t = &mut self.tabs[i];
-        t.dirty = true;
-        t.unwritten = true;
+        self.tabs[i].ink_unsaved = true;
         self.touch();
-    }
-
-    /// What tab `i`'s file is to hold: its text, and its page after it.
-    pub fn file_text(&mut self, i: usize) -> String {
-        self.tabs[i].file_text()
     }
 
     /// Where tab `i`'s cursor and scroll are now.
@@ -500,6 +518,8 @@ impl Session {
     /// Tab `i` was saved to `path`.
     pub fn saved(&mut self, i: usize, path: PathBuf, stamp: Option<Stamp>) {
         let t = &mut self.tabs[i];
+        // saved as another file: its drawing goes beside that one too (the old file keeps its own)
+        t.ink_unsaved |= t.sheet.is_some() && t.path.as_deref() != Some(path.as_path());
         (t.path, t.stamp, t.dirty, t.notice) = (Some(path), stamp, false, None);
         self.touch();
     }
@@ -575,7 +595,8 @@ impl Session {
                 Some(_) => match files::read(path) {
                     Ok(r) => {
                         (t.crlf, t.bom, t.stamp, t.notice) = (r.crlf, r.bom, r.stamp, None);
-                        (t.text, t.sheet) = load(Some(path), r.text);
+                        t.text = r.text;
+                        t.reload_ink();
                         t.generation += 1;
                         t.unwritten = true;
                     }
@@ -602,7 +623,8 @@ impl Session {
         let r = files::read(&path)?;
         let t = &mut self.tabs[i];
         (t.crlf, t.bom, t.stamp, t.notice, t.dirty) = (r.crlf, r.bom, r.stamp, None, false);
-        (t.text, t.sheet) = load(Some(&path), r.text);
+        t.text = r.text;
+        t.reload_ink();
         t.generation += 1;
         t.unwritten = true;
         self.touch();
@@ -610,7 +632,7 @@ impl Session {
     }
 
     pub fn needs_write(&self) -> bool {
-        self.index_changed || !self.gone.is_empty() || self.tabs.iter().any(|t| t.unwritten)
+        self.index_changed || !self.gone.is_empty() || self.tabs.iter().any(|t| t.unwritten || t.ink_unsaved)
     }
 
     /// What the cache must write now; from here on the session counts as written.
@@ -621,8 +643,7 @@ impl Session {
             .filter(|t| t.unwritten)
             .map(|t| {
                 t.unwritten = false;
-                // as its file would hold it, so a page comes back with its ink
-                (t.id, t.file_text())
+                (t.id, t.text.clone())
             })
             .collect();
         self.index_changed = false;
@@ -698,31 +719,58 @@ mod tests {
         s.view(i, cursor, [0.0, 40.0 * cursor[0] as f32]);
     }
 
-    /// A Markdown file ending in a page's hidden block opens as a page with the block taken off its text; one whose block is
-    /// damaged opens as its whole text, nothing taken off, and is no page; a text file is never split.
+    /// A note with a container beside it opens as its text exactly as the file has it, with its page from the container; one
+    /// whose container is damaged opens as its text with no page and a word why (the container untouched); a `.txt` drawn on
+    /// opens on its page; the container itself, opened, opens its note. The same from the tabs' cache. Ink drawn before the
+    /// text was changed by another program follows its paragraph.
     #[test]
-    fn a_page_opens_with_its_ink_and_a_damaged_one_as_its_text() {
-        let store = Store::new(std::env::temp_dir().join(format!("ygg-notes-test-{}-pages", std::process::id())));
-        let _ = std::fs::remove_dir_all(store.dir());
-        store.prepare().unwrap();
-        let mut sheet = ink::Sheet::new("F", 15.5, "# A\n", 0);
-        let good = ink::join("# A\n", &sheet.encode("# A\n", 0));
-        let damaged = good.replace("\"v\":1", "\"v\":\"one\"");
-        let dir = store.dir().to_path_buf();
-        for (name, text, page) in [("good.md", &good, true), ("damaged.md", &damaged, false), ("good.txt", &good, false)] {
-            std::fs::write(dir.join(name), text).unwrap();
+    fn a_note_opens_with_its_container_and_a_damaged_one_as_its_text() {
+        let d = Scratch::new("pages");
+        let store = d.store();
+        let dir = d.0.clone();
+        let text = "# A\n\nOne.\n\nTwo.\n";
+        for (name, plain) in [("good.md", false), ("plain.txt", true)] {
+            let note = dir.join(name);
+            std::fs::write(&note, text).unwrap();
+            mtzy::write(&mtzy::short_of(&note), &note, &mut mtzy::tests::drawn(text, plain), text, 1).unwrap();
+        }
+        std::fs::write(dir.join("damaged.md"), text).unwrap();
+        std::fs::write(dir.join("damaged.mtzy"), b"PK\x03\x04 not really").unwrap();
+        std::fs::write(dir.join("none.md"), text).unwrap();
+        for (name, page, error, formatted) in [
+            ("good.md", true, false, true),
+            ("plain.txt", true, false, true),
+            ("damaged.md", false, true, true),
+            ("none.md", false, false, true),
+        ] {
             let mut s = fresh(&store);
             s.open(&dir.join(name)).unwrap();
             let t = &s.tabs[s.active];
-            assert_eq!(t.sheet.is_some(), page, "{name}");
-            assert_eq!(t.text, if page { "# A\n" } else { text.as_str() }, "{name}");
-            // and the cache keeps it as the file has it
+            assert_eq!((t.text.as_str(), t.sheet.is_some(), t.ink_error.is_some(), t.formatted), (text, page, error, formatted), "{name}");
             write(&mut s, &store);
             let back = Session::restore(store.load());
             let t = back.tabs.iter().find(|t| t.path.as_deref() == Some(dir.join(name).as_path())).unwrap();
-            assert_eq!((t.text.as_str(), t.sheet.is_some()), (if page { "# A\n" } else { text.as_str() }, page), "{name} from the cache");
+            assert_eq!((t.text.as_str(), t.sheet.is_some(), t.ink_error.is_some()), (text, page, error), "{name} from the cache");
         }
-        let _ = std::fs::remove_dir_all(store.dir());
+        assert_eq!(std::fs::read(dir.join("damaged.mtzy")).unwrap(), b"PK\x03\x04 not really");
+        assert!(fresh(&store).tabs.iter().all(|t| !t.ink_unsaved && !t.dirty), "opening writes nothing");
+        // the container opened: its note in a tab (the one already open comes to the front)
+        let mut s = fresh(&store);
+        s.open(&dir.join("good.mtzy")).unwrap();
+        assert_eq!(s.tabs[s.active].path.as_deref(), Some(dir.join("good.md").as_path()));
+        s.open(&dir.join("plain.mtzy")).unwrap();
+        assert_eq!(s.tabs[s.active].path.as_deref(), Some(dir.join("plain.txt").as_path()));
+        assert!(s.open(&dir.join("nobody.mtzy")).is_err());
+        // another program adds a paragraph above the ink's: read again, the ink is on its paragraph still
+        let edited = "# A\n\nAdded elsewhere.\n\nOne.\n\nTwo.\n";
+        std::fs::write(dir.join("good.md"), edited).unwrap();
+        let mut s = fresh(&store);
+        s.open(&dir.join("good.md")).unwrap();
+        let t = &mut s.tabs[s.active];
+        let (txt, generation) = (t.text.clone(), t.generation);
+        let sheet = t.sheet.as_mut().unwrap();
+        sheet.sync(&txt, generation);
+        assert_eq!(sheet.index_of(sheet.ink.strokes[0].anchor.unwrap()), Some(2), "still One.'s");
     }
 
     /// Three tabs (a saved file with edits of its own, two untitled), the session dropped without a word, as a kill does:

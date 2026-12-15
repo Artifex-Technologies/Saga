@@ -7,6 +7,6 @@ Exec=yggdrasil-notes %F
 Icon=accessories-text-editor
 Terminal=false
 Categories=Utility;TextEditor;
-MimeType=text/plain;text/markdown;text/x-markdown;
+MimeType=text/plain;text/markdown;text/x-markdown;application/x-yggdrasil-mtzy;
 Keywords=notepad;text;editor;plain;paste;markdown;md;readme;
 StartupWMClass=yggdrasil-notes

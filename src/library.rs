@@ -5,7 +5,8 @@
 //!
 //! Nothing here touches a file without being asked: Remove from Recent and Clear all history change only the list; a note is
 //! renamed once, from its first line, when it was made from the sidebar, and after that only by Rename; a note is moved or
-//! copied only by `relocate`, which takes its `<name>.assets` folder along and, for a file from outside the Notes folder, brings
+//! copied only by `relocate`, which takes its `<name>.assets` folder and its drawing (`<name>.mtzy`) along and, for a file
+//! from outside the Notes folder, brings
 //! the local pictures it links to into that folder (the links in the moved or copied note rewritten, the original untouched on
 //! a copy).
 //!
@@ -14,6 +15,7 @@
 
 use crate::cache;
 use crate::files;
+use crate::mtzy;
 use crate::page;
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
@@ -231,7 +233,7 @@ impl Library {
         let mut n = 1;
         let path = loop {
             let p = dir.join(numbered("Untitled", n, "md"));
-            if !assets_of(&p).exists() {
+            if !assets_of(&p).exists() && !mtzy::short_of(&p).exists() {
                 match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
                     Ok(_) => break p,
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -315,7 +317,11 @@ impl Library {
 
     /// A note made from the sidebar that was never written to, closed: its empty file goes again. Anything else stays.
     pub fn drop_if_empty(&mut self, path: &Path) -> bool {
-        if !self.is_unnamed(path) || fs::metadata(path).map(|m| m.len() != 0).unwrap_or(true) || assets_of(path).exists() {
+        if !self.is_unnamed(path)
+            || fs::metadata(path).map(|m| m.len() != 0).unwrap_or(true)
+            || assets_of(path).exists()
+            || !matches!(mtzy::find(path), mtzy::Found::Missing { .. })
+        {
             return false;
         }
         let p = real(path);
@@ -416,8 +422,7 @@ pub fn matches(path: &Path, text: Option<&str>, query: &str) -> bool {
     }
     match text {
         Some(t) => t.to_lowercase().contains(&q),
-        // a page's hidden block is not its text
-        None => files::read(path).is_ok_and(|r| crate::ink::text_of(&r.text).to_lowercase().contains(&q)),
+        None => files::read(path).is_ok_and(|r| r.text.to_lowercase().contains(&q)),
     }
 }
 
@@ -458,20 +463,20 @@ fn numbered(stem: &str, n: usize, ext: &str) -> String {
     }
 }
 
-/// `dir`/`stem.ext`, or `stem 2.ext` and so on: a name that neither a file nor an assets folder has (`but`: the file being
-/// renamed, whose own name is free).
+/// `dir`/`stem.ext`, or `stem 2.ext` and so on: a name that neither a file, an assets folder nor a drawing (`stem.mtzy`) has
+/// (`but`: the file being renamed, whose own name is free).
 fn unique(dir: &Path, stem: &str, ext: &str, but: Option<&Path>) -> PathBuf {
     let mut n = 1;
     loop {
         let p = dir.join(numbered(stem, n, ext));
-        if Some(p.as_path()) == but || (!p.exists() && !assets_of(&p).exists()) {
+        if Some(p.as_path()) == but || (!p.exists() && !assets_of(&p).exists() && !mtzy::short_of(&p).exists()) {
             return p;
         }
         n += 1;
     }
 }
 
-/// The folder beside a note that holds its pictures and drawings: `Name.assets` for `Name.md`.
+/// The folder beside a note that holds the pictures its text links to: `Name.assets` for `Name.md`.
 pub fn assets_of(note: &Path) -> PathBuf {
     note.with_file_name(format!("{}.assets", stem_of(note)))
 }
@@ -509,15 +514,48 @@ fn copy_path(from: &Path, to: &Path, tags: &Tags) -> io::Result<()> {
     tags.copy(from, to)
 }
 
-/// A note renamed in its folder, its assets folder with it, and the note's links into that folder rewritten.
+/// A note renamed in its folder, its assets folder and its drawing with it, and the note's links into that folder rewritten.
 fn rename_with_assets(from: &Path, to: &Path, tags: &Tags) -> io::Result<()> {
     let links = pictures_of(from);
+    let drawing = drawing_of(from);
     move_path(from, to, tags)?;
     let assets = assets_of(from);
     if assets.is_dir() {
         move_path(&assets, &assets_of(to), tags)?;
     }
+    carry_drawing(drawing, to, Mode::Move, tags)?;
     rewrite(to, from, &links, false).map_err(io::Error::other)
+}
+
+/// The container of the note at `note` that goes where it goes, and whether it can be read: its own, or one that cannot be
+/// read but is surely its (no other note of its name beside it). None: it has none.
+fn drawing_of(note: &Path) -> Option<(PathBuf, bool)> {
+    match mtzy::find(note) {
+        mtzy::Found::Ours(c) => Some((c, true)),
+        mtzy::Found::Damaged { path, shared: false, .. } => Some((path, false)),
+        _ => None,
+    }
+}
+
+/// A note's container (`drawing_of`, taken before the note moved) moved or copied beside the note now at `to`, renamed with
+/// it (`Name.mtzy`) and its manifest naming the note's new name; a container that cannot be read goes as it is.
+fn carry_drawing(drawing: Option<(PathBuf, bool)>, to: &Path, mode: Mode, tags: &Tags) -> io::Result<()> {
+    let Some((from, readable)) = drawing else { return Ok(()) };
+    let dest = match mtzy::find(to) {
+        mtzy::Found::Missing { create } => create,
+        _ => {
+            let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            return Err(io::Error::other(format!("{name} already has a drawing beside it, so its own stayed where it was")));
+        }
+    };
+    match mode {
+        Mode::Move => move_path(&from, &dest, tags)?,
+        Mode::Copy => copy_path(&from, &dest, tags)?,
+    }
+    if readable {
+        mtzy::retarget(&dest, to).map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 /// Moves or copies the note `src` into the folder `dest` (made if it is not there): the new path. The name stays, numbered when
@@ -539,6 +577,7 @@ pub fn relocate(src: &Path, dest: &Path, mode: Mode, outside: bool, tags: &Tags)
     let links = pictures_of(src);
     let failed = |e: io::Error| format!("{name}: {e}");
     let assets = assets_of(src);
+    let drawing = drawing_of(src);
     match mode {
         Mode::Move => {
             move_path(src, &target, tags).map_err(failed)?;
@@ -553,6 +592,7 @@ pub fn relocate(src: &Path, dest: &Path, mode: Mode, outside: bool, tags: &Tags)
             }
         }
     }
+    carry_drawing(drawing, &target, mode, tags).map_err(failed)?;
     rewrite(&target, src, &links, outside)?;
     Ok(target)
 }
@@ -644,12 +684,12 @@ fn rewrite(note: &Path, src: &Path, read: &Option<(files::Read, Vec<Link>)>, out
 }
 
 /// `dir`/`stem.ext`, or `stem 2.ext` and so on, the first that is not there.
-pub fn unique_plain(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+fn unique_plain(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     (1..).map(|n| dir.join(numbered(stem, n, ext))).find(|p| !p.exists()).unwrap_or_else(|| dir.join(stem))
 }
 
 /// The link from a note to `rest` in its assets folder: `Name.assets/rest`, with what a link cannot hold as is percent-encoded.
-pub fn relative_link(assets: &Path, rest: &Path) -> String {
+fn relative_link(assets: &Path, rest: &Path) -> String {
     let folder = assets.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut out = encode(&folder);
     for c in rest.components() {
@@ -917,6 +957,43 @@ mod tests {
                 assert_eq!(t.fallback_files().len(), 4, "{:?}", t.fallback_files());
             }
         }
+    }
+
+    /// A note's drawing (`Name.mtzy`) goes where the note goes: moved into a folder that has one of its name (numbered, the
+    /// container renamed with it and naming the new name), copied (the original keeps its own), renamed; a container that
+    /// cannot be read goes along untouched; a new note never takes a name whose container is there.
+    #[test]
+    fn the_drawing_follows_its_note() {
+        let d = Scratch::new("lib-mtzy");
+        let mut l = lib(&d);
+        let work = l.new_folder(&l.root, "Work").unwrap();
+        let text = "# Trip\n\nDay one.\n";
+        let note = l.root.join("Trip plan.md");
+        std::fs::write(&note, text).unwrap();
+        mtzy::write(&mtzy::short_of(&note), &note, &mut mtzy::tests::drawn(text, false), text, 1).unwrap();
+        std::fs::write(work.join("Trip plan.md"), "another\n").unwrap();
+        let moved = relocate(&note, &work, Mode::Move, false, &l.tags).unwrap();
+        assert_eq!(moved, work.join("Trip plan 2.md"));
+        assert!(!mtzy::short_of(&note).exists(), "nothing left behind");
+        assert_eq!(mtzy::find(&moved), mtzy::Found::Ours(work.join("Trip plan 2.mtzy")));
+        assert_eq!(mtzy::manifest(&work.join("Trip plan 2.mtzy")).unwrap().text, "Trip plan 2.md");
+        assert_eq!(mtzy::read(&work.join("Trip plan 2.mtzy"), &moved).unwrap().ink.strokes.len(), 1);
+        assert!(matches!(mtzy::find(&work.join("Trip plan.md")), mtzy::Found::Missing { .. }), "the other one has none");
+        let copy = relocate(&moved, &l.root, Mode::Copy, false, &l.tags).unwrap();
+        assert_eq!(mtzy::find(&copy), mtzy::Found::Ours(l.root.join("Trip plan 2.mtzy")));
+        assert_eq!(mtzy::find(&moved), mtzy::Found::Ours(work.join("Trip plan 2.mtzy")), "the original keeps its own");
+        let renamed = l.rename(&copy, "Holiday").unwrap();
+        assert_eq!(mtzy::find(&renamed), mtzy::Found::Ours(l.root.join("Holiday.mtzy")));
+        assert_eq!(mtzy::manifest(&l.root.join("Holiday.mtzy")).unwrap().text, "Holiday.md");
+        assert_eq!(std::fs::read_to_string(&renamed).unwrap(), text, "the text itself untouched");
+        // a damaged one goes as it is
+        std::fs::write(l.root.join("Holiday.mtzy"), b"damaged").unwrap();
+        let back = l.rename(&renamed, "Away").unwrap();
+        assert_eq!(std::fs::read(l.root.join("Away.mtzy")).unwrap(), b"damaged");
+        // a new note's name is never one whose container is there
+        std::fs::write(l.root.join("Untitled.mtzy"), b"x").unwrap();
+        assert_eq!(l.new_note(None).unwrap(), l.root.join("Untitled 2.md"));
+        assert!(back.is_file());
     }
 
     #[test]
