@@ -53,11 +53,15 @@ pub struct Data {
     pub pins: Vec<PathBuf>,
     /// Notes made from the sidebar whose name is still to come from their first line.
     pub unnamed: Vec<PathBuf>,
+    /// The Draw switch: the pen (or mouse) draws on a Markdown page rather than pointing.
+    pub draw: bool,
+    /// "Draw with finger": a finger draws too (off: a finger scrolls and never draws).
+    pub finger: bool,
 }
 
 impl Default for Data {
     fn default() -> Data {
-        Data { version: VERSION, open: None, recent: vec![], pins: vec![], unnamed: vec![] }
+        Data { version: VERSION, open: None, recent: vec![], pins: vec![], unnamed: vec![], draw: false, finger: false }
     }
 }
 
@@ -412,7 +416,8 @@ pub fn matches(path: &Path, text: Option<&str>, query: &str) -> bool {
     }
     match text {
         Some(t) => t.to_lowercase().contains(&q),
-        None => files::read(path).is_ok_and(|r| r.text.to_lowercase().contains(&q)),
+        // a page's hidden block is not its text
+        None => files::read(path).is_ok_and(|r| crate::ink::text_of(&r.text).to_lowercase().contains(&q)),
     }
 }
 
@@ -639,12 +644,12 @@ fn rewrite(note: &Path, src: &Path, read: &Option<(files::Read, Vec<Link>)>, out
 }
 
 /// `dir`/`stem.ext`, or `stem 2.ext` and so on, the first that is not there.
-fn unique_plain(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+pub fn unique_plain(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     (1..).map(|n| dir.join(numbered(stem, n, ext))).find(|p| !p.exists()).unwrap_or_else(|| dir.join(stem))
 }
 
 /// The link from a note to `rest` in its assets folder: `Name.assets/rest`, with what a link cannot hold as is percent-encoded.
-fn relative_link(assets: &Path, rest: &Path) -> String {
+pub fn relative_link(assets: &Path, rest: &Path) -> String {
     let folder = assets.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut out = encode(&folder);
     for c in rest.components() {

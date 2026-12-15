@@ -733,7 +733,9 @@ impl App {
             }
             let t = &self.s.tabs[i];
             if t.dirty && t.notice.is_none() {
-                match files::write(&path, &t.text, t.crlf, t.bom) {
+                let (crlf, bom) = (t.crlf, t.bom);
+                let text = self.s.file_text(i);
+                match files::write(&path, &text, crlf, bom) {
                     Ok(stamp) => self.s.saved(i, path, stamp),
                     Err(e) => self.say(e),
                 }
@@ -747,7 +749,7 @@ impl App {
         if !self.lib.in_notes(&path) {
             return;
         }
-        if self.s.tabs[i].text.is_empty() && self.lib.drop_if_empty(&path) {
+        if self.s.tabs[i].text.is_empty() && self.s.tabs[i].sheet.is_none() && self.lib.drop_if_empty(&path) {
             self.side.stale = true;
             return;
         }

@@ -6,6 +6,7 @@
 pub use crate::cache::Split;
 use crate::cache::{Entry, Index, Job, Loaded, Stamp};
 use crate::files;
+use crate::ink;
 use crate::page;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -53,6 +54,8 @@ pub struct Tab {
     pub both: bool,
     /// In the right-hand group of a split window.
     pub right: bool,
+    /// A page (ink.rs): its look, ink and pictures, kept in the file after the text (`text` is the text alone).
+    pub sheet: Option<ink::Sheet>,
     /// The text changed since it was last given to the cache.
     unwritten: bool,
 }
@@ -82,6 +85,23 @@ impl Tab {
 
     fn blank(&self) -> bool {
         self.path.is_none() && self.text.is_empty()
+    }
+
+    /// What its file holds: the text, and a page's hidden block after it.
+    pub fn file_text(&mut self) -> String {
+        match &mut self.sheet {
+            Some(sh) => ink::join(&self.text, &sh.encode(&self.text, self.generation)),
+            None => self.text.clone(),
+        }
+    }
+}
+
+/// A file's text as a tab holds it: a Markdown file's page (its hidden block) taken off into a sheet.
+fn load(path: Option<&Path>, text: String) -> (String, Option<ink::Sheet>) {
+    if path.is_some_and(page::is_markdown) {
+        ink::split(&text)
+    } else {
+        (text, None)
     }
 }
 
@@ -138,6 +158,7 @@ impl Session {
                 },
             };
             let formatted = e.formatted.unwrap_or_else(|| e.path.as_deref().is_some_and(page::is_markdown));
+            let (text, sheet) = load(e.path.as_deref(), text);
             s.tabs.push(Tab {
                 id: e.id,
                 formatted: formatted && !e.both,
@@ -153,6 +174,7 @@ impl Session {
                 bom: e.bom,
                 restore_view: true,
                 unwritten,
+                sheet,
                 ..Tab::default()
             });
         }
@@ -317,7 +339,8 @@ impl Session {
         let mut tab = Tab { path: Some(path.to_path_buf()), unwritten: true, formatted: page::is_markdown(path), ..Tab::default() };
         if path.exists() {
             let r = files::read(path)?;
-            (tab.text, tab.crlf, tab.bom, tab.stamp) = (r.text, r.crlf, r.bom, r.stamp);
+            (tab.crlf, tab.bom, tab.stamp) = (r.crlf, r.bom, r.stamp);
+            (tab.text, tab.sheet) = load(Some(path), r.text);
         }
         tab.id = self.take_id();
         tab.right = self.tabs[self.active].right;
@@ -450,6 +473,19 @@ impl Session {
         self.edited(i);
     }
 
+    /// Tab `i`'s ink changed (its text did not): to be written, to its file too.
+    pub fn ink_changed(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        t.dirty = true;
+        t.unwritten = true;
+        self.touch();
+    }
+
+    /// What tab `i`'s file is to hold: its text, and its page after it.
+    pub fn file_text(&mut self, i: usize) -> String {
+        self.tabs[i].file_text()
+    }
+
     /// Where tab `i`'s cursor and scroll are now.
     pub fn view(&mut self, i: usize, cursor: [usize; 2], scroll: [f32; 2]) {
         let t = &mut self.tabs[i];
@@ -538,7 +574,8 @@ impl Session {
                 Some(_) if t.dirty => t.notice = Some(Notice::Changed),
                 Some(_) => match files::read(path) {
                     Ok(r) => {
-                        (t.text, t.crlf, t.bom, t.stamp, t.notice) = (r.text, r.crlf, r.bom, r.stamp, None);
+                        (t.crlf, t.bom, t.stamp, t.notice) = (r.crlf, r.bom, r.stamp, None);
+                        (t.text, t.sheet) = load(Some(path), r.text);
                         t.generation += 1;
                         t.unwritten = true;
                     }
@@ -564,7 +601,8 @@ impl Session {
         let Some(path) = self.tabs[i].path.clone() else { return Ok(()) };
         let r = files::read(&path)?;
         let t = &mut self.tabs[i];
-        (t.text, t.crlf, t.bom, t.stamp, t.notice, t.dirty) = (r.text, r.crlf, r.bom, r.stamp, None, false);
+        (t.crlf, t.bom, t.stamp, t.notice, t.dirty) = (r.crlf, r.bom, r.stamp, None, false);
+        (t.text, t.sheet) = load(Some(&path), r.text);
         t.generation += 1;
         t.unwritten = true;
         self.touch();
@@ -583,7 +621,8 @@ impl Session {
             .filter(|t| t.unwritten)
             .map(|t| {
                 t.unwritten = false;
-                (t.id, t.text.clone())
+                // as its file would hold it, so a page comes back with its ink
+                (t.id, t.file_text())
             })
             .collect();
         self.index_changed = false;
@@ -657,6 +696,33 @@ mod tests {
         s.tabs[i].text.push_str(text);
         s.edited(i);
         s.view(i, cursor, [0.0, 40.0 * cursor[0] as f32]);
+    }
+
+    /// A Markdown file ending in a page's hidden block opens as a page with the block taken off its text; one whose block is
+    /// damaged opens as its whole text, nothing taken off, and is no page; a text file is never split.
+    #[test]
+    fn a_page_opens_with_its_ink_and_a_damaged_one_as_its_text() {
+        let store = Store::new(std::env::temp_dir().join(format!("ygg-notes-test-{}-pages", std::process::id())));
+        let _ = std::fs::remove_dir_all(store.dir());
+        store.prepare().unwrap();
+        let mut sheet = ink::Sheet::new("F", 15.5, "# A\n", 0);
+        let good = ink::join("# A\n", &sheet.encode("# A\n", 0));
+        let damaged = good.replace("\"v\":1", "\"v\":\"one\"");
+        let dir = store.dir().to_path_buf();
+        for (name, text, page) in [("good.md", &good, true), ("damaged.md", &damaged, false), ("good.txt", &good, false)] {
+            std::fs::write(dir.join(name), text).unwrap();
+            let mut s = fresh(&store);
+            s.open(&dir.join(name)).unwrap();
+            let t = &s.tabs[s.active];
+            assert_eq!(t.sheet.is_some(), page, "{name}");
+            assert_eq!(t.text, if page { "# A\n" } else { text.as_str() }, "{name}");
+            // and the cache keeps it as the file has it
+            write(&mut s, &store);
+            let back = Session::restore(store.load());
+            let t = back.tabs.iter().find(|t| t.path.as_deref() == Some(dir.join(name).as_path())).unwrap();
+            assert_eq!((t.text.as_str(), t.sheet.is_some()), (if page { "# A\n" } else { text.as_str() }, page), "{name} from the cache");
+        }
+        let _ = std::fs::remove_dir_all(store.dir());
     }
 
     /// Three tabs (a saved file with edits of its own, two untitled), the session dropped without a word, as a kill does:

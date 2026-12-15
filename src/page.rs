@@ -8,6 +8,7 @@
 
 use crate::find;
 use crate::highlight;
+use crate::ink::Place;
 use crate::md::{Alert, Block, Inline, Item, Style};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Label, Layout, Margin, Rect, RichText, Sense,
@@ -114,10 +115,53 @@ pub fn open_external(target: &str) {
     }
 }
 
+/// The fonts pages were made with that are not the system's font now, in the order they were first asked for (`page_fonts`).
+static PAGE_FONTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// The page's own fonts (the system's sans and mono, with real bold and italic), as named families beside the window's (which
 /// follow the system font through yggdrasil_ui::fonts, like every Yggdrasil app). Added with every reload of the fonts, so a font
 /// chosen in Settings shows on the page too; all five or none (the page then shows bold as brighter text, `has_doc_fonts`).
+/// Then the fonts of pages made in another font (`page_fonts`), each as `page<n>`, `page<n>-b`, `-i` and `-bi`.
 pub fn doc_fonts(defs: &mut egui::FontDefinitions) {
+    system_doc_fonts(defs);
+    let wanted = PAGE_FONTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (n, family) in wanted.iter().enumerate() {
+        let pats: Vec<String> = ["regular", "bold", "italic", "bold:italic"].iter().map(|s| format!("{family}:{s}")).collect();
+        let files = yggdrasil_ui::fonts::fc_files(&pats.iter().map(String::as_str).collect::<Vec<_>>());
+        let names = [format!("page{n}"), format!("page{n}-b"), format!("page{n}-i"), format!("page{n}-bi")];
+        let faces: Vec<_> =
+            files.into_iter().zip([400.0, 700.0, 400.0, 700.0]).filter_map(|(f, w)| Some((std::fs::read(f?).ok()?, w))).collect();
+        if faces.len() == 4 {
+            for (name, (bytes, w)) in names.iter().zip(faces) {
+                yggdrasil_ui::fonts::add_family(defs, name, yggdrasil_ui::fonts::face(bytes, w));
+            }
+        }
+    }
+}
+
+/// The families a page made in `font` is drawn in: None for the system's font now (the page's usual fonts), else `page<n>`
+/// once it is loaded (the first time, it is asked for and loaded; until then the usual fonts stand in).
+pub fn page_fonts(ctx: &egui::Context, font: &str, system: &str) -> Option<String> {
+    if font == system || font.is_empty() {
+        return None;
+    }
+    let n = {
+        let mut list = PAGE_FONTS.lock().unwrap_or_else(|e| e.into_inner());
+        match list.iter().position(|f| f == font) {
+            Some(n) => n,
+            None => {
+                list.push(font.to_string());
+                drop(list);
+                yggdrasil_ui::fonts::set_extra(ctx, doc_fonts);
+                return None;
+            }
+        }
+    };
+    let name = format!("page{n}");
+    yggdrasil_ui::fonts::has_family(ctx, &name).then_some(name)
+}
+
+fn system_doc_fonts(defs: &mut egui::FontDefinitions) {
     let want = [
         ("doc", "sans:regular", 400.0),
         ("doc-b", "sans:bold", 700.0),
@@ -167,10 +211,27 @@ struct Page<'a> {
     nest: usize,
     origin: f32,
     tops: &'a mut Vec<f32>,
+    /// A page's own fonts (`page_fonts`), its scale, the pictures the text makes room for, the ones being wrapped around
+    /// (their side, the room they take and where they end), where each was put, and the column's left and right
+    own: Option<&'a str>,
+    scale: f32,
+    floats: &'a [Float],
+    active: Vec<(Place, f32, f32)>,
+    float_rects: &'a mut Vec<(usize, Rect)>,
+    column: (f32, f32),
 }
 
 impl Page<'_> {
     fn family(&self, s: Style) -> FontFamily {
+        if let (Some(own), false) = (self.own, s.code) {
+            let suffix = match (s.bold, s.italic) {
+                (true, true) => "-bi",
+                (true, false) => "-b",
+                (false, true) => "-i",
+                _ => "",
+            };
+            return FontFamily::Name(format!("{own}{suffix}").into());
+        }
         if !self.fonts {
             return if s.code { FontFamily::Monospace } else { FontFamily::Proportional };
         }
@@ -202,7 +263,46 @@ pub struct Look<'a> {
     pub find: &'a str,
     pub current: usize,
     pub jump: bool,
+    /// A page (ink.rs): laid out at its own width and text size, scaled as a whole.
+    pub fixed: Option<Fixed<'a>>,
 }
+
+/// How a page is laid out: its width and text size (page units), its own fonts (`page_fonts`, None: the usual ones), the
+/// pictures its text makes room for, and how tall it is at least (page units: its ink below the text, room to draw on).
+pub struct Fixed<'a> {
+    pub width: f32,
+    pub size: f32,
+    pub own: Option<&'a str>,
+    pub floats: &'a [Float],
+    pub min_height: f32,
+}
+
+/// A picture the text makes room for: after top-level block `block` (in line, `x` from the left) or beside it and the blocks
+/// after it (wrapped, on the left or the right), `size` in page units; `pic` names it in `Laid::floats`.
+pub struct Float {
+    pub block: usize,
+    pub place: Place,
+    pub size: egui::Vec2,
+    pub x: f32,
+    pub pic: usize,
+}
+
+/// Where the page was laid out this frame, for what is drawn on it (canvas.rs): its column (its left and top are the page's
+/// origin), its scale (screen points per page unit), where each top-level block begins (page units from the column's top),
+/// where the pictures the text made room for went, and a place in the painter under the text.
+pub struct Laid {
+    pub column: Rect,
+    pub scale: f32,
+    pub tops: Vec<f32>,
+    pub floats: Vec<(usize, Rect)>,
+    pub behind: egui::layers::ShapeIdx,
+}
+
+/// What draws on a page once its text is laid out (`show`).
+pub type Overlay<'a> = dyn FnMut(&mut egui::Ui, &Laid) + 'a;
+
+/// The gap between a wrapped picture and the text beside it (page units).
+const WRAP_GAP: f32 = 14.0;
 
 /// What a frame of the page gave back: a link clicked, a code block copied, where each of Find's matches was drawn, where each
 /// of the page's own (top-level) blocks begins from the top of the page, how far the page is scrolled, and how tall it is.
@@ -216,28 +316,47 @@ pub struct Out {
     pub height: f32,
 }
 
-/// The page of `blocks`, centred and at most `MAX_WIDTH` wide, in a scroll area of its own per tab (`id`), scrolled to
-/// `scroll_to` if given. The heading named by `anchor` is scrolled to.
-pub fn show(ui: &mut egui::Ui, id: u64, blocks_: &[Block], look: &Look, anchor: &mut Option<String>, scroll_to: Option<f32>) -> Out {
+/// The page of `blocks`, centred and at most `MAX_WIDTH` wide (a page: its own width, scaled to the window), in a scroll area of
+/// its own per tab (`id`), scrolled to `scroll_to` if given. The heading named by `anchor` is scrolled to. `overlay` draws on the
+/// page once its text is laid out (ink, pictures), in the page's scroll area.
+pub fn show(
+    ui: &mut egui::Ui,
+    id: u64,
+    blocks_: &[Block],
+    look: &Look,
+    anchor: &mut Option<String>,
+    scroll_to: Option<f32>,
+    overlay: Option<&mut Overlay>,
+) -> Out {
     let mut out = Out::default();
     let mut area = egui::ScrollArea::vertical().id_salt(("notes-page", id)).auto_shrink([false, false]);
     if let Some(y) = scroll_to {
         area = area.vertical_scroll_offset(y);
     }
+    let mut overlay = overlay;
     let shown = area.show(ui, |ui| {
         let origin = ui.min_rect().top();
         let avail = ui.available_width();
-        let width = (avail - 48.0).min(MAX_WIDTH * look.zoom).max(160.0);
+        let (scale, width, size) = match &look.fixed {
+            Some(f) => {
+                let scale = look.zoom.min((avail - 48.0) / f.width).max(0.1);
+                (scale, f.width * scale, f.size * scale)
+            }
+            None => (look.zoom, (avail - 48.0).min(MAX_WIDTH * look.zoom).max(160.0), BASE_SIZE * look.zoom),
+        };
         let pad = ((avail - width) / 2.0).max(0.0);
         ui.add_space(26.0);
+        let mut float_rects = vec![];
         ui.horizontal_top(|ui| {
             ui.add_space(pad);
             ui.vertical(|ui| {
                 ui.set_width(width);
+                let top_left = ui.cursor().min;
+                let behind = ui.painter().add(egui::Shape::Noop);
                 let mut page = Page {
                     pal: look.pal,
                     fonts: has_doc_fonts(ui.ctx()),
-                    size: BASE_SIZE * look.zoom,
+                    size,
                     width,
                     dir: look.dir,
                     text: look.pal.text,
@@ -252,16 +371,36 @@ pub fn show(ui: &mut egui::Ui, id: u64, blocks_: &[Block], look: &Look, anchor: 
                     nest: 0,
                     origin,
                     tops: &mut out.tops,
+                    own: look.fixed.as_ref().and_then(|f| f.own),
+                    scale,
+                    floats: look.fixed.as_ref().map(|f| f.floats).unwrap_or_default(),
+                    active: vec![],
+                    float_rects: &mut float_rects,
+                    column: (top_left.x, top_left.x + width),
                 };
                 if blocks_.is_empty() {
-                    ui.label(RichText::new("This file is empty.").color(look.pal.dim));
+                    if look.fixed.is_none() {
+                        ui.label(RichText::new("This file is empty.").color(look.pal.dim));
+                    }
                 } else {
                     blocks(ui, &mut page, blocks_);
+                }
+                if let Some(f) = &look.fixed {
+                    let used = ui.cursor().top() - top_left.y;
+                    if used < f.min_height * scale {
+                        ui.add_space(f.min_height * scale - used);
+                    }
                 }
                 if look.jump {
                     if let Some(r) = out.hits.get(look.current) {
                         ui.scroll_to_rect(*r, Some(Align::Center));
                     }
+                }
+                if let Some(draw) = overlay.as_mut() {
+                    let column = Rect::from_min_max(top_left, pos2(top_left.x + width, ui.cursor().top().max(top_left.y + 1.0)));
+                    let tops = out.tops.iter().map(|t| (origin + t - top_left.y) / scale).collect();
+                    let laid = Laid { column, scale, tops, floats: std::mem::take(&mut float_rects), behind };
+                    draw(ui, &laid);
                 }
             });
         });
@@ -285,10 +424,57 @@ fn blocks(ui: &mut egui::Ui, c: &mut Page, bs: &[Block]) {
         }
         if c.nest == 1 {
             c.tops.push(ui.cursor().top() - c.origin);
+            top_block(ui, c, b, c.tops.len() - 1);
+        } else {
+            block(ui, c, b);
         }
-        block(ui, c, b);
+    }
+    if c.nest == 1 {
+        // the text ends beside a wrapped picture: the page goes on below it
+        let bottom = c.active.iter().map(|a| a.2).fold(f32::MIN, f32::max);
+        let top = ui.cursor().top();
+        if bottom > top {
+            ui.add_space(bottom - top);
+        }
     }
     c.nest -= 1;
+}
+
+/// One of the page's own blocks (`k`), beside the pictures wrapped around it and before the ones in line after it.
+fn top_block(ui: &mut egui::Ui, c: &mut Page, b: &Block, k: usize) {
+    let top = ui.cursor().top();
+    let (scale, (left_x, right_x)) = (c.scale, c.column);
+    for f in c.floats.iter().filter(|f| f.block == k && matches!(f.place, Place::Left | Place::Right)) {
+        let (w, h) = ((f.size.x * scale).min(right_x - left_x), f.size.y * scale);
+        let x = if f.place == Place::Left { left_x } else { right_x - w };
+        c.float_rects.push((f.pic, Rect::from_min_size(pos2(x, top), vec2(w, h))));
+        c.active.push((f.place, w + WRAP_GAP * scale, top + h));
+    }
+    c.active.retain(|a| a.2 > top);
+    let room = |side: Place| c.active.iter().filter(|a| a.0 == side).map(|a| a.1).fold(0.0, f32::max);
+    let (left, right) = (room(Place::Left), room(Place::Right));
+    if left + right > 0.0 {
+        let old = c.width;
+        c.width = (old - left - right).max(80.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(left);
+            ui.vertical(|ui| {
+                ui.set_width(c.width);
+                block(ui, c, b);
+            });
+        });
+        c.width = old;
+    } else {
+        block(ui, c, b);
+    }
+    for f in c.floats.iter().filter(|f| f.block == k && f.place == Place::Inline) {
+        let (w, h) = ((f.size.x * scale).min(right_x - left_x), f.size.y * scale);
+        ui.add_space(c.size * 0.5);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+        let x = (left_x + f.x * scale).clamp(left_x, (right_x - w).max(left_x));
+        c.float_rects.push((f.pic, Rect::from_min_size(pos2(x, r.top()), vec2(w, h))));
+    }
 }
 
 fn block(ui: &mut egui::Ui, c: &mut Page, b: &Block) {

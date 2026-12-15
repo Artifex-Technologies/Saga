@@ -41,6 +41,7 @@ desktop, in the system font.
   current one in the accent colour. Every button has a name for screen readers and a tooltip with its key, and Tab reaches
   each of them.
 - **Markdown.** Below.
+- **Drawing on pages.** Below.
 - **The sidebar.** Below.
 - **View.** Word wrap (Alt+Z), a monospace font, the text size (Ctrl+plus, Ctrl+minus, Ctrl+0, or Ctrl+wheel). The bar at the
   bottom shows the line and column, the characters (and how many are selected), the zoom, wrap, the line ends and the encoding.
@@ -79,6 +80,70 @@ too). The mode is kept per tab.
   its own here, it asks first: Keep mine or Reload).
 
     yggdrasil-notes [FILE...]
+
+## Drawing on pages
+
+A Markdown tab shown formatted (or as both views) has a **Draw** switch under the menus (View > Draw, or **Ctrl+Shift+D**; a text
+file has none). On, the pen draws on the page; off, it points, scrolls and follows links as before. The pen reaches Notes as the
+mouse (its tip the left button), so the switch is what tells drawing from pointing; pressure, tilt and the pen's eraser end come
+later, when Notes reads the pen itself. The switch is kept with the sidebar's list.
+
+- **A note becomes a page.** A Markdown note in `~/Documents/Notes` turns into a page at its first drawing: from then on its text
+  is laid out at a fixed page width, in the font and text size it had then (kept with the page, so a font chosen later in
+  Settings does not move its words under the ink), and Ctrl+plus, Ctrl+minus and a narrower window scale the whole page
+  instead of wrapping its text anew. While the Draw switch is on, a note not yet a page is shown that way already, so the first
+  stroke lands where it was drawn.
+- **Ink stays with its text.** Each stroke, label and picture belongs to the top-level block it was put on (a heading, a
+  paragraph, a list, a code block): a paragraph added or changed above it carries it down, an edited paragraph keeps its ink, and
+  ink whose block is deleted stays where it was on the page.
+- **Typing stays in the text**: the source, or the left side of both views (where the page on the right follows as I type). The
+  page takes ink and pictures only.
+- **Tools**: Pen, Pencil (thinner and lighter), Marker (broad), Highlighter (broad and see-through, under the text); the
+  Eraser, taking whole strokes or only the part of a stroke it passes over; the Lasso, drawn round ink to select it, then dragged
+  to move it or by its corners to resize it (Delete removes it, Esc lets it go); Line, Arrow, Rectangle and Ellipse, dragged
+  from corner to corner; **holding the pen still at the end of a stroke straightens it** (a line, or a rectangle or ellipse
+  when the stroke closes on itself), as on an iPad; Fill, a tap inside a closed shape filling it with the colour; Text, a tap to
+  put a label on the page (a tap on a label changes it, emptied it goes). Three widths per tool, a palette (the page's own text
+  colour first, which is light on a dark page and dark on a light one, then six colours) and a picker for any other colour.
+  **Ruler**: a ruler on the page to move by its middle and turn by its knob (it settles at level and every 45°); a stroke begun
+  just outside its edge runs along that edge. **Undo** and **Redo** (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y on the page) step through
+  the ink; in both views they are the text's while the text has the keyboard. **Paper**: blank, grid or dots, per page.
+- **Pictures** (Picture…, a picture file dropped on the page, or a picture pasted, while drawing) are copied into the note's
+  `Name.assets` folder and put on the page in line, under the block they were put on. Right-click one for its place: in line,
+  wrapped with the text on its right or its left, behind the text, or in front of it; or to delete it. With the Lasso tool it is
+  dragged to another place and resized by its corners.
+- **A finger or the pen.** View > **Draw with finger** is off by default: a finger on the page scrolls and never draws, so only
+  the pen (or the mouse) leaves ink. On, a finger draws too. Either way, touches are ignored while the pen is down, so a hand
+  resting on the screen moves nothing (palm rejection). Both are told apart from what the windowing layer sends: a finger
+  arrives as a touch followed by the pointer events made from it, the pen as the pointer alone.
+- **Saved as drawn.** A page is a note in the Notes folder, so its ink is written to its file with the text's own beat (no
+  Ctrl+S), and the tabs' cache keeps it too.
+- **A Markdown file from elsewhere** (a repository's README, say) never becomes a page. What is drawn on it stays a drawing over
+  it until the Draw switch is turned off (or Place drawing on the toolbar, or the window closes): then it goes into the file's
+  `Name.assets` folder as an SVG picture of just its own size, linked between the blocks after the one it began on, and the file
+  waits for Ctrl+S like any edit. A picture put on such a file is linked there the same way.
+
+**The file.** A page stays one Markdown file that GitHub, Minos and any viewer show as its text: ordinary Markdown, then one
+HTML comment at the very end, which viewers do not show:
+
+    <!-- yggdrasil-notes page v1
+    {"v":1,"w":860,"font":"Atkinson Hyperlegible","size":15.5,"paper":"grid","tops":[0,38.5,…],"s":[{"k":"pen","c":"text","w":2.5,"a":2,"p":"AAgQ…"}],"l":[…],"i":[…]}
+    -->
+
+`w` is the page's width, `font` and `size` the font and text size it was made with, `paper` its paper, and `tops` where each
+top-level block began when the page was last laid out (so ink of a block deleted before the page is shown again still stays where
+it was). Each stroke (`s`) has its kind, its colour (`text` for the page's text colour, else `rrggbbaa`), its width, a fill and
+whether it is closed, the index of the block it belongs to (`a`; none: the page itself), and its points: x and y in quarters
+of a point from the block's top, each after the first as the difference from the one before, as zigzag varints in base64
+(about three bytes a point). Labels (`l`) and pictures (`i`: a file name in the assets folder, its place and size) belong to
+blocks the same way. Two dashes never occur inside the comment (they are written `-\u002d`), so nothing in it can end it early.
+A block that is damaged, or from a newer Notes, is left in the text as it is: the note opens as its text, and nothing of it is
+dropped. Moving or copying a note (in Notes; Minos too once it carries the assets folder) keeps everything together.
+
+**Light.** Nothing is drawn while nothing changes; the only wait is while the pen is held still at the end of a stroke (to
+straighten it). Each finished stroke is turned into triangles once, kept by the stroke, the scale and the text colour, and
+copied where its block is on each frame; only strokes in view are copied, so a long page redraws cheaply. The ink is drawn in
+the page's own scroll area, over the text, with the paper, the pictures behind the text and the highlighter under it.
 
 ## The sidebar
 
@@ -205,6 +270,27 @@ another start knocks.
   notes with their counts (a tagged file elsewhere that was never opened is not listed), a click lists the notes, a row names
   its tags; the right-click menu's Tags submenu opens with a named checkmark per tag and the New tag box; an untagged tag
   leaves the list.
+- `ink`: a page's hidden block round-trips exactly (text, look, strokes, labels and pictures; two dashes in a label cannot end
+  it; a Markdown viewer sees only the text); a damaged block (an unknown kind, broken JSON, no end, a newer version, text after
+  it, broken points) opens as the whole text with nothing dropped; points round-trip compactly; ink stays with its paragraph
+  when one is added above, after the file is written and read again, and when the paragraph is edited; ink and a label of a
+  deleted paragraph stay where it was; blocks are found again in order; the eraser's reach, a cut into two pieces, the end cut
+  off, a filled shape erased from inside; the lasso takes what is mostly inside; holding still straightens a wobbly line into a
+  line, a drawn square into a rectangle and a ring into an ellipse; a concave shape is filled whole; a drawing as an SVG
+  picture (colours, a label's text escaped, an arrow's head).
+- `touch`: a finger told from the pen; a palm put down, moved and lifted while the pen draws leaves only the pen's events; the
+  pen coming down on a resting finger drops that finger.
+- `canvas`: the ruler puts a stroke begun just outside it on its edge; corners scale what they hold; a stroke's and a filled
+  shape's triangles at their scale.
+- Drawing (pointer and touch events, headless): a stroke over a note's third block makes the note a page, its file the same
+  Markdown with the hidden block after it; with a paragraph added above, the ink belongs to the same paragraph, now lower; the
+  file read again has it there. With Draw with finger off a finger leaves no mark and the pen draws; on, the finger draws; a
+  palm put down while the pen draws does not pull its line. A README from elsewhere never becomes a page: its drawing goes into
+  its text as `![Drawing](README.assets/drawing.svg)` between its paragraphs when Draw is turned off, Ctrl+S writes no hidden
+  block, and a text file has no Draw switch. Every drawing control is named, and only what applies shows (no paper before a
+  page, Undo once there is something to undo, the eraser's two ways with the eraser); Ctrl+Z and Ctrl+Shift+Z step the ink;
+  with the switch off the pen leaves no mark. The lasso selects a stroke, Delete removes it and Ctrl+Z brings it back. A page
+  opens with its ink and a damaged one as its whole text, from its file and from the tabs' cache; a text file is never split.
 - The window: every control has a name for screen readers, Tab and Shift+Tab reach every control, and keys that come faster than
   the frames (Ctrl+T and typing) act in the order they came.
 
@@ -225,5 +311,18 @@ pasted nothing.
   the status bar speak for the tab in front only. Both views keep the sides together block by block, so inside one very long
   block (a huge code block or table) the two can drift a little until the next block.
 - When another start hands a file over, the window asks the desktop to come to the front; the desktop may only mark it instead.
+- Drawing: no pen pressure or tilt yet, and the pen's eraser end is the pen; until Notes reads the pen itself, the Draw switch
+  says whether the pen draws or points. Strokes are smoothed lightly, not fitted to curves.
+- A page scales its text with its fixed width, but a few spacings on the page (code blocks' and quotes' margins) are fixed
+  points, so at a zoom far from 100 % ink drawn inside a code block or a quote can sit a little off its line (ink follows each
+  block's top exactly).
+- A page's own font is loaded through fontconfig by its family name; a font no longer installed falls back to what
+  fontconfig offers for that name. Code on a page is in the system's monospace font of the day.
+- Pictures placed on a page are in its hidden block, not in its Markdown, so GitHub shows a page's text without them (and
+  without its ink). A deleted picture's file stays in the assets folder (Undo can bring it back).
+- A drawing on a file from elsewhere is drawn in the page's own text colour of the moment, so an SVG made on a dark page has
+  light lines; it is kept in memory until it is placed, which happens at the latest when the window closes.
+- Wrapped pictures make room beside whole blocks: the text beside one is narrower from the block it is put on until the block
+  after its bottom, not line by line.
 - A moved note's links to anything other than pictures (another file next to a README, say) are not rewritten; Search reads
   every listed note once per change of the query, which is quick for a notebook but not meant for thousands of large files.
