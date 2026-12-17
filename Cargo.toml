@@ -1,17 +1,18 @@
 [package]
-name = "yggdrasil-notes"
-version = "0.1.0"
+name = "saga"
+version = "1.0.0"
 edition = "2021"
-description = "Notes: tabs of plain text and Markdown, every tab kept on disk as you type"
+description = "Saga: notes in tabs, plain text and Markdown kept on disk as you type, with drawing on pages"
 license = "MPL-2.0"
 
 [[bin]]
-name = "yggdrasil-notes"
+name = "saga"
 path = "src/main.rs"
 
 [dependencies]
-yggdrasil-conf = { path = "../yggdrasil-conf" }
-yggdrasil-ui = { path = "../yggdrasil-ui" }
+# Yggdrasil's shared crates (its settings, look and file tags), pinned by commit; moved on when Saga needs a change there
+yggdrasil-conf = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "fe22a308a6de788ef536f1c5c345b1a72dfb95a3" }
+yggdrasil-ui = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "fe22a308a6de788ef536f1c5c345b1a72dfb95a3" }
 # eframe's features as packages/yggdrasil-ui/Cargo.toml lists them (no system_fonts, no winit title bars)
 eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }
 # the index of the tabs kept on disk (cache.rs)
@@ -30,4 +31,4 @@ libc = "0.2"
 # a page's container (`Name.mtzy`, mtzy.rs): a zip, deflate in pure Rust (zlib-rs), the same crate and features as the report
 zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # the notes' tags (the user.xdg.tags attribute, the fallback store, colours and names), shared with Minos
-yggdrasil-tags = { path = "../tags" }
+yggdrasil-tags = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "fe22a308a6de788ef536f1c5c345b1a72dfb95a3" }

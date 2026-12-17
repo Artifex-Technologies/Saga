@@ -1,14 +1,14 @@
-# Notes (`yggdrasil-notes`)
+# Saga
 
-Yggdrasil's notepad, laid out like Windows 11's Notepad: plain text in tabs, and every tab kept on disk as I type, saved to a
+Saga is Yggdrasil's notepad ("Notes" in its menus and launcher), laid out like Windows 11's Notepad: plain text in tabs, and every tab kept on disk as I type, saved to a
 file or not, named or untitled. It is also the desktop's Markdown reader: a Markdown file opens formatted, and Ctrl+E shows
 its source. Closing the window never asks to save, and the tabs come back after closing it, a restart,
 logging off and on, an update or a crash, each with its cursor, selection and scroll. Light or dark like the rest of the
 desktop, in the system font.
 
-![Notes: three tabs, one of them a file, with Find and Replace open](../../assets/screenshots/notes.png)
+![Notes: three tabs, one of them a file, with Find and Replace open](docs/screenshots/notes.png)
 
-![The same in the light style](../../assets/screenshots/notes-light.png)
+![The same in the light style](docs/screenshots/notes-light.png)
 
 - **Tabs.** Ctrl+N or Ctrl+T opens one, Ctrl+W closes one, Ctrl+Tab and Ctrl+Shift+Tab (or Ctrl+PageDown and Ctrl+PageUp) move
   between them. An untitled tab is named after its first line; a dot beside a tab's name means its text is not in a file yet.
@@ -46,9 +46,9 @@ desktop, in the system font.
 - **View.** Word wrap (Alt+Z), a monospace font, the text size (Ctrl+plus, Ctrl+minus, Ctrl+0, or Ctrl+wheel). The bar at the
   bottom shows the line and column, the characters (and how many are selected), the zoom, wrap, the line ends and the encoding.
 
-![Undo after closing a tab with unsaved text](../../assets/screenshots/notes-undo.png)
+![Undo after closing a tab with unsaved text](docs/screenshots/notes-undo.png)
 
-All the keys: [docs/keys/notes.md](../../docs/keys/notes.md).
+All the keys: [docs/keys/notes.md](docs/KEYS.md).
 
 ## Markdown
 
@@ -97,7 +97,7 @@ is its text as plain paragraphs on a page, nothing in it read as Markdown; a `.t
 - **The text file is never changed by drawing.** What is drawn goes into a file beside the note with its name and the ending
   `.mtzy` (`Trip plan.md` and `Trip plan.mtzy`), made at the first drawing with no question and removed when the last thing on
   the page is. It is a zip with the page, the ink, the labels, the pictures placed on the page and a preview; the format is open
-  and written up in [docs/MTZY.md](../../docs/MTZY.md). Two notes of one name in one folder (`x.md`, `x.txt`): the first drawn
+  and written up in [docs/MTZY.md](docs/MTZY.md). Two notes of one name in one folder (`x.md`, `x.txt`): the first drawn
   on takes `x.mtzy`, the other `x.txt.mtzy`. Opening a `.mtzy` (from Minos, say) opens its note.
 - **Ink stays with its text.** Each stroke, label and picture belongs to the top-level block it was put on (a heading, a
   paragraph, a list, a code block; in a `.txt`, a paragraph): a paragraph added or changed above it carries it down, an edited
@@ -163,7 +163,7 @@ started with a file (a double-click in Minos, `yggdrasil-notes FILE`) it opens a
   each known tag (the seven colours and my own), ticked or unticked without the menu closing, and a box to type a new one
   (Enter adds it). A note's coloured tags show as dots at the right of its name. The tags are the file's own, in its
   `user.xdg.tags` attribute (`getfattr -n user.xdg.tags FILE` shows them), or on a disk without such attributes in the
-  shared fallback store, with the colours and names Minos uses too ([packages/tags](../tags/README.md)).
+  shared fallback store, with the colours and names Minos uses too ([packages/tags](https://github.com/Artifex-Technologies/Yggdrasil/blob/main/packages/tags/README.md)).
 - **Moving a note**: drag it onto a folder, or right-click > Move to. Inside the Notes folder it simply moves. A file from
   anywhere else asks first, saying where it lives: Move, Copy instead (the original stays as it was) or Cancel. A note's
   `Name.assets` folder (its pictures) and its drawing (`Name.mtzy`) move or are copied with it; a file from outside also brings
@@ -210,9 +210,23 @@ An idle window does no work: the text cursor stops blinking ten seconds after th
 wakes it. The tabs are written by one thread that sleeps until there is something to write; the socket's thread sleeps until
 another start knocks.
 
+## Getting it
+
+On Labyrinth OS it comes with the system as the package `saga-git`, from the `[labyrinth]` package repository, and updates
+with the rest of it. It replaces `yggdrasil-notes`, the name it had while it lived in the Yggdrasil repository: `pacman -Syu`
+swaps one for the other, and the tabs, notes and settings stay where they were.
+
+To build it yourself: `cargo build --release --locked` with stable Rust. It runs on Wayland or X11 with libxkbcommon,
+fontconfig and Vulkan or OpenGL; xdg-desktop-portal gives it the Open and Save As dialogs, and xdg-utils opens links in their
+own programs. Cargo fetches three of Yggdrasil's shared crates (yggdrasil-conf, yggdrasil-ui and yggdrasil-tags: its settings,
+its look and the file tags shared with Minos) from the Yggdrasil repository, pinned by commit in `Cargo.toml`.
+
+The command is `saga`. The window's id and the desktop file keep the old name (`yggdrasil-notes`), so file associations and
+pins made before the move keep working.
+
 ## How it is tested
 
-`cargo test` in this folder:
+`cargo test` in this repository:
 
 - `cache`: the index written and read back unchanged; the folder 0700 and its files 0600; a crash between the temporary file
   and the rename (the new text written to a temporary file, never renamed) leaves the old tabs exactly as they were, and the
@@ -343,3 +357,8 @@ pasted nothing.
   after its bottom, not line by line.
 - A moved note's links to anything other than pictures (another file next to a README, say) are not rewritten; Search reads
   every listed note once per change of the query, which is quick for a notebook but not meant for thousands of large files.
+
+## Licence
+
+Mozilla Public License 2.0 (`LICENSE`), like Yggdrasil. The `.mtzy` format is described in full in `docs/MTZY.md` so that
+other programs can read and write it.

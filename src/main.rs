@@ -2841,7 +2841,7 @@ mod tests {
         frame(&ctx, &mut app, vec![key(Key::E, Modifiers::COMMAND | Modifiers::SHIFT)]);
         assert!(!app.s.tabs[1].both);
 
-        let doc = include_str!("../../../docs/keys/notes.md");
+        let doc = include_str!("../docs/KEYS.md");
         let mut seen = HashSet::new();
         for row in doc.lines().filter(|l| l.starts_with("| ") && !l.starts_with("| Keys") && !l.starts_with("| ---")) {
             let keys = row.split('|').nth(1).unwrap().trim();

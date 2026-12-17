@@ -1,0 +1,136 @@
+# The .mtzy format (version 1)
+
+A `.mtzy` file (said "mitzee": M = Markdown, T = text, Z = zip, Y = Yggdrasil) holds what was drawn on a note in Notes: the
+page's width, font and paper, the ink, the text labels, the pictures placed on the page, a small preview, and a fingerprint of
+each paragraph so the ink finds its paragraph again after the text was edited in another program. The note's own text file is
+never changed by drawing; it stays plain Markdown or plain text that every program reads as before.
+
+I made the format open: it is described here in full, under the same licence as the rest of Saga (MPL-2.0), and anyone may
+read or write it. The code that reads and writes it is `src/mtzy.rs` (the container) and
+`src/ink.rs` (`page.json`).
+
+## Where it lives
+
+- Beside its note, with the note's name and the ending `.mtzy`: `Trip plan.md` has `Trip plan.mtzy`, `list.txt` has
+  `list.mtzy`. It is an ordinary visible file, so it is seen and copied with its note.
+- It is made at the first stroke, label or picture on any `.md` or `.txt` file, inside `~/Documents/Notes` or anywhere else, and
+  written again as the drawing changes (with the beat the tabs are kept with, about half a second after the pen stops). When
+  everything on the page is removed, the file is removed.
+- **Two notes of one name.** `x.mtzy` belongs to the file its manifest names. If `x.md` and `x.txt` lie in the same folder, the
+  first one drawn on takes `x.mtzy`, and the other one's drawing is `x.txt.mtzy` (or `x.md.mtzy`): the note's whole name, which
+  always belongs to that note.
+- **Moved or renamed.** Moving, copying or renaming a note in Notes takes its `.mtzy` along, renames it with the note and
+  rewrites the manifest's file name. If another program renamed both the note and its `.mtzy` (so the manifest names a file
+  that is no longer there), the note takes it back, unless a second note of the same name lies beside it. A note moved without
+  its `.mtzy` loses nothing: they join again when they are side by side.
+- **Opened by itself.** The desktop knows the type (`application/x-yggdrasil-mtzy`, a kind of zip, glob `*.mtzy`;
+  `yggdrasil-mtzy.xml`), and opening a `.mtzy` opens its note in Notes: the file the manifest names, else (a
+  container that cannot be read, or a manifest naming a file that is gone) the note its own name points to, a Markdown one
+  before a text one.
+
+## Inside
+
+A zip file. Entries are stored (no compression) or deflated; no other compression and no encryption.
+
+| Entry | Compression | What it holds |
+| --- | --- | --- |
+| `mimetype` | stored, first | The bytes `application/x-yggdrasil-mtzy`, nothing else (no newline). As in ODF and EPUB it is the first entry, uncompressed and without extra fields, so the type is readable at byte 38 of the file. |
+| `manifest.json` | deflated | The format's name and version, the text file it belongs to, and what made it. |
+| `page.json` | deflated | The page: its look, its ink, its labels, its pictures' places and the paragraphs' fingerprints. |
+| `pictures/<name>` | stored (SVG: deflated) | Each picture placed on the page, under the name `page.json` gives it. |
+| `preview.svg` | deflated | The ink and labels alone, dark on light, cut to their own size. Optional: a page with only pictures has none. |
+
+Pictures linked in the Markdown text itself (`![](Name.assets/map.png)`) are not in the container; they stay in the note's
+`Name.assets` folder, so other Markdown viewers still show them. The container holds only the pictures placed on the page.
+
+The preview is SVG rather than PNG: it is made from the same paths as the ink, needs no renderer, and stays sharp at any size.
+
+### manifest.json
+
+```json
+{
+  "format": "yggdrasil-mtzy",
+  "version": 1,
+  "text": "Trip plan.md",
+  "created_by": "Yggdrasil Notes 0.1.0"
+}
+```
+
+- `format`: always `yggdrasil-mtzy`.
+- `version`: the format's version. A reader leaves a container of a version it does not know alone (it does not read it and
+  never writes over it).
+- `text`: the note's file name, in the same folder; a plain name, never a path.
+- `created_by`: the program and version that wrote it, for people; readers do not act on it.
+
+### page.json
+
+```json
+{"w":860.0,"font":"Atkinson Hyperlegible","size":15.5,"paper":"grid","tops":[0.0,38.5,92.0],
+ "h":["5d1b0a3c9e2f4471","a0c3f2e1d4b59687","0f1e2d3c4b5a6978"],
+ "s":[{"k":"pen","c":"text","w":2.5,"a":2,"p":"AAgQ…"}],
+ "l":[{"a":0,"x":5.0,"y":6.0,"t":"North","c":"text","s":16.0}],
+ "i":[{"f":"photo.png","a":1,"x":0.0,"y":0.0,"w":320.0,"h":200.0,"m":"inline"}]}
+```
+
+Lengths are in points of the page at 100 %, from the page's left edge and from the top of the block a thing belongs to.
+
+- `w`: the page's width. `font`, `size`: the font family and text size the page was made with (the text is laid out with them
+  from then on, so ink stays on its words when the system font changes). `paper`: `blank`, `grid` or `dots`.
+- `tops`: where each top-level block of the text began when the page was last laid out. A block is a heading, a paragraph, a
+  list, a quote, a code block or a table in Markdown; in a `.txt`, a paragraph (lines between blank lines).
+- `h`: each of those blocks' fingerprint, in the same order: FNV-1a (64 bits) of the block's source text with the white space
+  at its ends trimmed, as 16 lowercase hex digits. Offset basis `cbf29ce484222325`, prime `100000001b3`.
+- `s`, strokes: `k` the kind (`pen`, `pencil`, `marker`, `highlighter`, `line`, `arrow`, `rect`, `ellipse`), `c` the colour
+  (`text`: the page's text colour, light on a dark page and dark on a light one; else `rrggbbaa` in hex), `w` the width, `f` a
+  fill colour (absent: none), `z` closed (absent: false), `a` the index of the block it belongs to (absent: the page itself,
+  from the page's top), `p` its points.
+- `l`, labels: `a` as above, `x`, `y` where it begins, `t` its text, `c` its colour, `s` its size.
+- `i`, pictures: `f` its name in `pictures/`, `a`, `x`, `y` as above, `w`, `h` its size, `m` its place: `inline` (on its own
+  between blocks), `left` or `right` (the text wrapped on its other side), `behind` or `front` (of the text).
+
+### Points
+
+A stroke's points are x and y in quarters of a point. The first point is from its block's top-left; every later one is the
+difference from the one before. Each number is a zigzag varint (`(v << 1) ^ (v >> 63)`, then 7 bits a byte, low bits first,
+the top bit set on every byte but the last), x then y, all bytes together written as standard base64 without padding (`A–Z`,
+`a–z`, `0–9`, `+`, `/`). A hand-drawn point takes about three bytes.
+
+## Ink follows its paragraph
+
+When a note is opened, the fingerprints in `h` are matched against the blocks of the text as it is now (the longest run of
+blocks found unchanged, in order; between two found blocks, changed ones take the old ones' places in turn, so an edited
+paragraph keeps its ink). Ink on a block found again is drawn at that block's new place; ink whose block is gone stays where
+the block last was (`tops`). The same matching runs as the text is typed in Notes, so a paragraph added above carries the ink
+below it down.
+
+## Safety
+
+A reader of this format must never let a container stop its note from opening, and Notes does not: a container that cannot be
+read leaves the note's text to open as it is, says "The drawing in Name.mtzy could not be read (why)", is never written over or
+removed, and drawing on that note is off until the container is put right or moved away. Notes refuses a container when:
+
+- it is larger than 256 MB on the disk, holds more than 2000 entries, or its entries together unpack to more than 256 MB
+  (`manifest.json` to more than 64 kB, `page.json` to more than 32 MB); an entry that unpacks to more than it says is refused
+  too, so a zip bomb is stopped before it is unpacked;
+- any entry's name is absolute, contains `..`, `.`, a backslash, a colon or an empty part, or is not UTF-8;
+- an entry is encrypted, `mimetype` is missing, not first, compressed or different, or the manifest is missing, of another
+  format, of a version above 1, or names a path rather than a file;
+- `page.json` cannot be read whole (a kind, colour or place it does not know, broken points, a block index past `tops`,
+  fingerprints that do not match `tops` in number, sizes out of range).
+
+Unknown entries with safe names are ignored, so a later version 1 writer may add entries. Picture names in `page.json` are plain
+names; a picture the page names but the zip lacks shows as a framed "Picture not found".
+
+## Writing
+
+A container is written whole each time: to a temporary file in the same folder (`.Name.mtzy.notes-<pid>.tmp`), flushed to the
+disk (fsync), renamed over the old one, and then the folder itself is flushed, so the rename is on the disk too. A crash or a
+power cut at any moment leaves either the old container or the new one, never half of one. The file keeps the old container's
+permissions and extended attributes; a new container takes its note's permissions, so a private note's drawing is private too.
+There is no backup copy beside it.
+
+## Limits
+
+- Pictures are copied into the container (at most 64 MB each), so a page with many large photos makes a large file, written
+  again as the page changes.
+- The preview has no pictures and no text of the note, only the ink and labels.
