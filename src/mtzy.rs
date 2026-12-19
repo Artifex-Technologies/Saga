@@ -277,12 +277,7 @@ fn options(method: CompressionMethod) -> SimpleFileOptions {
 }
 
 fn new_manifest(note: &Path) -> Manifest {
-    Manifest {
-        format: FORMAT.into(),
-        version: VERSION,
-        text: name_of(note),
-        created_by: format!("Yggdrasil Notes {}", env!("CARGO_PKG_VERSION")),
-    }
+    Manifest { format: FORMAT.into(), version: VERSION, text: name_of(note), created_by: format!("Saga {}", env!("CARGO_PKG_VERSION")) }
 }
 
 /// The container's bytes: `sheet` (laid against `text`, of `generation`) for the text file `note`.
