@@ -1,6 +1,6 @@
 # The .mtzy format (version 1)
 
-A `.mtzy` file (said "mitzee": M = Markdown, T = text, Z = zip, Y = Yggdrasil) holds what was drawn on a note in Notes: the
+A `.mtzy` file (said "mitzee": M = Markdown, T = text, Z = zip, Y = Yggdrasil) holds what was drawn on a note in Saga: the
 page's width, font and paper, the ink, the text labels, the pictures placed on the page, a small preview, and a fingerprint of
 each paragraph so the ink finds its paragraph again after the text was edited in another program. The note's own text file is
 never changed by drawing; it stays plain Markdown or plain text that every program reads as before.
@@ -19,12 +19,12 @@ read or write it. The code that reads and writes it is `src/mtzy.rs` (the contai
 - **Two notes of one name.** `x.mtzy` belongs to the file its manifest names. If `x.md` and `x.txt` lie in the same folder, the
   first one drawn on takes `x.mtzy`, and the other one's drawing is `x.txt.mtzy` (or `x.md.mtzy`): the note's whole name, which
   always belongs to that note.
-- **Moved or renamed.** Moving, copying or renaming a note in Notes takes its `.mtzy` along, renames it with the note and
+- **Moved or renamed.** Moving, copying or renaming a note in Saga takes its `.mtzy` along, renames it with the note and
   rewrites the manifest's file name. If another program renamed both the note and its `.mtzy` (so the manifest names a file
   that is no longer there), the note takes it back, unless a second note of the same name lies beside it. A note moved without
   its `.mtzy` loses nothing: they join again when they are side by side.
 - **Opened by itself.** The desktop knows the type (`application/x-yggdrasil-mtzy`, a kind of zip, glob `*.mtzy`;
-  `yggdrasil-mtzy.xml`), and opening a `.mtzy` opens its note in Notes: the file the manifest names, else (a
+  `yggdrasil-mtzy.xml`), and opening a `.mtzy` opens its note in Saga: the file the manifest names, else (a
   container that cannot be read, or a manifest naming a file that is gone) the note its own name points to, a Markdown one
   before a text one.
 
@@ -52,7 +52,7 @@ The preview is SVG rather than PNG: it is made from the same paths as the ink, n
   "format": "yggdrasil-mtzy",
   "version": 1,
   "text": "Trip plan.md",
-  "created_by": "Yggdrasil Notes 0.1.0"
+  "created_by": "Saga 1.0.0"
 }
 ```
 
@@ -100,14 +100,14 @@ the top bit set on every byte but the last), x then y, all bytes together writte
 When a note is opened, the fingerprints in `h` are matched against the blocks of the text as it is now (the longest run of
 blocks found unchanged, in order; between two found blocks, changed ones take the old ones' places in turn, so an edited
 paragraph keeps its ink). Ink on a block found again is drawn at that block's new place; ink whose block is gone stays where
-the block last was (`tops`). The same matching runs as the text is typed in Notes, so a paragraph added above carries the ink
+the block last was (`tops`). The same matching runs as the text is typed in Saga, so a paragraph added above carries the ink
 below it down.
 
 ## Safety
 
-A reader of this format must never let a container stop its note from opening, and Notes does not: a container that cannot be
+A reader of this format must never let a container stop its note from opening, and Saga does not: a container that cannot be
 read leaves the note's text to open as it is, says "The drawing in Name.mtzy could not be read (why)", is never written over or
-removed, and drawing on that note is off until the container is put right or moved away. Notes refuses a container when:
+removed, and drawing on that note is off until the container is put right or moved away. Saga refuses a container when:
 
 - it is larger than 256 MB on the disk, holds more than 2000 entries, or its entries together unpack to more than 256 MB
   (`manifest.json` to more than 64 kB, `page.json` to more than 32 MB); an entry that unpacks to more than it says is refused

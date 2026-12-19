@@ -281,7 +281,7 @@ fn new_manifest(note: &Path) -> Manifest {
         format: FORMAT.into(),
         version: VERSION,
         text: name_of(note),
-        created_by: format!("Yggdrasil Notes {}", env!("CARGO_PKG_VERSION")),
+        created_by: format!("Saga {}", env!("CARGO_PKG_VERSION")),
     }
 }
 
