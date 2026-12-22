@@ -1,7 +1,8 @@
-# Formats, lints, tests and audits Saga on each push and pull request.
+# Formats, lints, tests and audits Saga on each pull request, and on main after each merge.
 name: checks
 on:
   push:
+    branches: [main] # a pull request's branch is tested by pull_request alone, not twice
   pull_request:
 # the token can read the repository and nothing else
 permissions:
