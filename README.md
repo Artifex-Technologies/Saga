@@ -6,7 +6,7 @@ its source. Closing the window never asks to save, and the tabs come back after 
 logging off and on, an update or a crash, each with its cursor, selection and scroll. Light or dark like the rest of the
 desktop, in the system font.
 
-![Notes: three tabs, one of them a file, with Find and Replace open](docs/screenshots/notes.png)
+![Notes: a Markdown note formatted, beside the sidebar with pinned and recent notes, folders and tags](docs/screenshots/notes.png)
 
 ![The same in the light style](docs/screenshots/notes-light.png)
 
@@ -40,6 +40,9 @@ desktop, in the system font.
   All** (Ctrl+Alt+Enter). Letters match in either case; there is no Match case switch. Every match is marked in the text, the
   current one in the accent colour. Every button has a name for screen readers and a tooltip with its key, and Tab reaches
   each of them.
+
+![Three tabs, one of them a file, with Find and Replace open](docs/screenshots/notes-find.png)
+
 - **Markdown.** Below.
 - **Drawing on pages.** Below.
 - **The sidebar.** Below.
@@ -65,6 +68,12 @@ paragraph, a list, a code block), at the same share of that block's height. Ctrl
 Source button or Ctrl+Shift+E again shows the source alone. Find works in the source there (its matches are marked on the page
 too). The mode is kept per tab.
 
+![A Markdown file formatted](docs/screenshots/notes-markdown.png)
+
+![The same file as its source, after Ctrl+E](docs/screenshots/notes-markdown-source.png)
+
+![Both views: a note's source on the left, its formatted page on the right](docs/screenshots/notes-both.png)
+
 - Links to web pages open in the browser; links to other Markdown and text files open in a tab of their own (or bring their tab
   to the front), and Alt+Left, or Back, returns to the tab the link was in; `#anchors` scroll to their heading; links to
   anything else open in its own program.
@@ -82,6 +91,8 @@ too). The mode is kept per tab.
     yggdrasil-notes [FILE...]
 
 ## Drawing on pages
+
+![A note with a vegetable bed drawn on it: a highlighted date, rows of plants and labels with arrows](docs/screenshots/notes-draw.png)
 
 A Markdown or `.txt` tab shown formatted (or as both views) has a **Draw** switch under the menus (View > Draw, or
 **Ctrl+Shift+D**). On, the pen draws on the page; off, it points, scrolls and follows links as before. The pen reaches Notes as
@@ -209,6 +220,13 @@ is cleaned the same way.
 An idle window does no work: the text cursor stops blinking ten seconds after the last key (as GTK's does), and nothing else
 wakes it. The tabs are written by one thread that sleeps until there is something to write; the socket's thread sleeps until
 another start knocks.
+
+## The screenshots
+
+They are made by a command, never by hand: from an [Yggdrasil](https://github.com/Artifex-Technologies/Yggdrasil) checkout,
+`scripts/screenshots.sh --from ../Saga` builds this app and takes each picture on Yggdrasil's headless compositor, in a sandbox
+without the network or my files. What each picture shows is in [tests/screenshots/shots.sh](tests/screenshots/shots.sh), the
+made-up notes beside it.
 
 ## Getting it
 
