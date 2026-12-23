@@ -321,11 +321,13 @@ fn preview(sheet: &Sheet) -> Option<String> {
 
 /// `bytes` written to `path` so that a crash at any moment leaves the old file or the new one: a temporary file in the same
 /// folder, flushed to the disk, renamed over the old one, and the folder flushed. It keeps the old container's permissions
-/// and extended attributes; a new one takes the note's permissions (a private note's drawing is private too).
+/// and extended attributes; a new one takes the note's permissions (a private note's drawing is private too), but beside a
+/// read-only note it can be written: the drawing is not the note.
 fn put(path: &Path, note: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = name_of(path);
-    let mode = fs::metadata(path).or_else(|_| fs::metadata(note)).map(|m| m.permissions().mode() & 0o666).unwrap_or(0o644);
+    let mode_of = |p: &Path| fs::metadata(p).map(|m| m.permissions().mode() & 0o666);
+    let mode = mode_of(path).or_else(|_| mode_of(note).map(|m| m | 0o200)).unwrap_or(0o644);
     let tmp = cache::stage(dir, &format!(".{name}.notes-{}.tmp", std::process::id()), bytes, mode).map_err(|e| e.to_string())?;
     if path.exists() {
         let _ = yggdrasil_tags::xattr::carry(path, &tmp);

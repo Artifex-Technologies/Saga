@@ -41,6 +41,24 @@ pub fn read(path: &Path) -> Result<Read, String> {
     Ok(Read { text, crlf, bom, stamp })
 }
 
+/// Whether this account may not write to the file: marked read-only, somebody else's, or on a disk that cannot be written.
+/// Saving puts a new copy in the file's place, which only the folder has to allow, so it has to be asked for first.
+pub fn read_only(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else { return false };
+    let Ok(p) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: `p` ends in NUL and outlives the call
+    meta.permissions().readonly() || unsafe { libc::access(p.as_ptr(), libc::W_OK) } != 0
+}
+
+/// A tab saved to its file: as `write`, but a read-only file stays as it is and the reason is given.
+pub fn save(path: &Path, text: &str, crlf: bool, bom: bool) -> Result<Option<Stamp>, String> {
+    if read_only(path) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return Err(format!("Not saved: {name} is read-only. Ctrl+Shift+S saves your text as another file"));
+    }
+    write(path, text, crlf, bom)
+}
+
 /// Saves by writing a new copy beside the file (flushed to the disk) and renaming it over the file, so a crash never leaves
 /// half a file; the file keeps its permissions and its extended attributes (its tags, `user.xdg.tags`, among them: the copy is
 /// given them before the rename). Where the folder cannot take a new file, or the copy cannot take the attributes, the file
@@ -155,6 +173,29 @@ mod tests {
         assert_eq!(stamp, Stamp::of(&p));
         assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o640);
         assert!(fs::read_dir(&d.0).unwrap().count() == 1, "no temporary file is left");
+    }
+
+    /// A file marked read-only is not replaced by a save, though its folder would allow it; a moved note's links are still
+    /// rewritten in it (`write`), and it stays read-only.
+    #[test]
+    fn a_read_only_file_is_not_saved_over() {
+        let d = Scratch::new("files-read-only");
+        let p = d.0.join("plan.md");
+        fs::write(&p, "kept\n").unwrap();
+        assert!(!read_only(&p) && !read_only(&d.0.join("none.md")));
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
+        let e = save(&p, "other\n", false, false).unwrap_err();
+        assert!(e.starts_with("Not saved: plan.md is read-only."), "{e}");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "kept\n");
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1, "no temporary file is left");
+        write(&p, "links rewritten\n", false, false).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "links rewritten\n");
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o444);
+        // and one that may be written, or is not there yet, is saved
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        save(&p, "mine\n", false, false).unwrap();
+        save(&d.0.join("new.md"), "new\n", false, false).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "mine\n");
     }
 
     /// A tagged note saved (a new copy renamed over it) keeps its tags, and any other `user.` attribute it had.

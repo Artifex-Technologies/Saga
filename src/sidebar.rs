@@ -733,7 +733,7 @@ impl App {
             }
             let t = &self.s.tabs[i];
             if t.dirty && t.notice.is_none() {
-                match files::write(&path, &t.text, t.crlf, t.bom) {
+                match files::save(&path, &t.text, t.crlf, t.bom) {
                     Ok(stamp) => self.s.saved(i, path, stamp),
                     Err(e) => self.say(e),
                 }
