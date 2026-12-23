@@ -28,7 +28,8 @@ desktop, in the system font.
   is Save as, Ctrl+O opens files (several at once). Both use the desktop's open and save dialog (Minos in Yggdrasil), asked
   through the FileChooser portal as the Event Viewer asks it; a file dropped on the window opens too. A file keeps its Windows line ends (CR LF) and its byte
   order mark if it had them. Saving writes a copy beside the file and puts it in place, so a crash never leaves half a file (in a
-  folder I may not write to, only the file itself is written).
+  folder I may not write to, only the file itself is written). A file marked read-only is never saved over: the tab keeps the text,
+  and Save as writes it to another file.
 - **Edits not saved to a file are kept too.** If the file was changed by another program in the meantime, a bar says so and asks:
   Keep mine, or Reload. If the file is gone, the bar says that and the text stays as unsaved. Neither side is ever dropped
   without asking.

@@ -372,7 +372,7 @@ impl App {
 
     fn save_to(&mut self, i: usize, path: PathBuf) {
         let (crlf, bom) = (self.s.tabs[i].crlf, self.s.tabs[i].bom);
-        match files::write(&path, &self.s.tabs[i].text, crlf, bom) {
+        match files::save(&path, &self.s.tabs[i].text, crlf, bom) {
             Ok(stamp) => {
                 self.s.saved(i, path.clone(), stamp);
                 self.remember(&path);
@@ -1663,6 +1663,9 @@ impl App {
                     let e = format!("The drawing in {name} could not be read ({why}); it is left as it is, and this note is not drawn on");
                     t.ink_error = Some(e.clone());
                     Err(e)
+                }
+                mtzy::Found::Ours(c) if files::read_only(&c) => {
+                    Err(format!("{} is read-only", c.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))
                 }
                 mtzy::Found::Ours(c) if sheet.is_empty() => std::fs::remove_file(&c).map_err(|e| e.to_string()),
                 mtzy::Found::Missing { .. } if sheet.is_empty() => Ok(()),
@@ -3077,6 +3080,38 @@ mod tests {
         app.keep_pages(None);
         assert_eq!(std::fs::read(d.0.join("other.mtzy")).unwrap(), b"PK damaged");
         assert!(app.s.tabs[i].sheet.is_none());
+    }
+
+    /// Saving never replaces a file marked read-only: the tab keeps the text as unsaved and the message says why. A drawing's
+    /// file is left the same way, and the drawing of a read-only note is kept, more than once.
+    #[test]
+    fn a_read_only_note_or_drawing_is_left_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let lock = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        let ctx = egui::Context::default();
+        let d = Scratch::new("read-only");
+        let md = d.0.join("plan.md");
+        let mut app = drawing(&d, &ctx, &md, "# Plan\n\nWords.\n");
+        lock(&md, 0o444);
+        let i = app.s.active;
+        let drawn = d.0.join("plan.mtzy");
+        let a = on_page(&app, 10.0, 10.0);
+        for n in 1..=2 {
+            pen_stroke(&ctx, &mut app, &[a, a + vec2(40.0, 20.0 * n as f32)]);
+            app.keep_pages(None);
+            assert_eq!(mtzy::read(&drawn, &md).unwrap().ink.strokes.len(), n, "{:?}", app.note);
+        }
+        lock(&drawn, 0o444);
+        let before = std::fs::read(&drawn).unwrap();
+        pen_stroke(&ctx, &mut app, &[a, a + vec2(10.0, 50.0)]);
+        app.keep_pages(None);
+        assert_eq!(std::fs::read(&drawn).unwrap(), before);
+        assert_eq!(app.note.as_ref().unwrap().0, "The drawing could not be kept: plan.mtzy is read-only");
+        app.s.set_text(i, "# Plan\n\nOther words.\n".into());
+        app.act(&ctx, Act::Save, Instant::now());
+        assert!(app.note.as_ref().unwrap().0.starts_with("Not saved: plan.md is read-only."), "{:?}", app.note);
+        assert!(app.s.tabs[i].unsaved());
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), "# Plan\n\nWords.\n");
     }
 
     /// The drawing tools are named for screen readers, and only those that apply show: no paper before a page, Undo once there
