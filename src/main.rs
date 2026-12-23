@@ -245,6 +245,18 @@ impl Saver {
     }
 }
 
+/// The window in front, also when it is minimized, once another start handed its files over. A Wayland window cannot raise
+/// itself, so Yggdrasil's compositor is asked, on a thread (it answers over a socket); the window's own request is for other
+/// desktops.
+fn to_front(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(ViewportCommand::Focus);
+    std::thread::spawn(|| {
+        if let Some(d) = yggdrasil_wm::Desk::detect() {
+            d.focus_class(APP_ID);
+        }
+    });
+}
+
 struct App {
     s: Session,
     /// Recent, the pins and the Notes folder (library.rs), and the sidebar that shows them.
@@ -418,7 +430,7 @@ impl App {
             for f in files {
                 self.open(&f);
             }
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            to_front(ctx);
         }
         let Some(picked) = self.picked.lock().unwrap().take() else { return };
         self.picking = false;
