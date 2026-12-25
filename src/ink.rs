@@ -9,11 +9,13 @@
 //! source trimmed, as 16 hex digits): read again against a text changed elsewhere, each block is found again by its
 //! fingerprint. Each stroke (`s`) has its kind `k`, colour `c` ("text": the page's text colour; else `rrggbbaa`), width `w`,
 //! fill `f`, closed `z`, the top-level block it belongs to `a` (its index; none: the page itself) and its points `p`: x and y
-//! in quarters of a point, the first from its block's top, the rest as differences, zigzag varints in base64. Labels (`l`)
-//! and pictures (`i`, a file in the container's `pictures/`, its place: in line, wrapped left or right, behind or in front of
-//! the text) are anchored the same way. docs/MTZY.md has the whole format.
+//! in quarters of a point, the first from its block's top, the rest as differences, zigzag varints in base64. A stroke drawn
+//! with a pen has the line's width at each point as well (`v`) and a pencil's how dark it is there (`d`), in hundredths and
+//! written the same way. Labels (`l`) and pictures (`i`, a file in the container's `pictures/`, its place: in line, wrapped left
+//! or right, behind or in front of the text) are anchored the same way. docs/MTZY.md has the whole format.
 
 use crate::md;
+use crate::nib::{self, Nib};
 use eframe::egui::{pos2, vec2, Color32, Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -23,6 +25,14 @@ use std::sync::Arc;
 pub const PAGE_WIDTH: f32 = crate::page::MAX_WIDTH;
 /// Points are kept in quarters of a point.
 const QUANTUM: f32 = 4.0;
+/// What a pen made of a line is kept in hundredths: its width up to ten times the stroke's own, its darkness up to all of it.
+const NIB_QUANTUM: f32 = 100.0;
+const WIDEST: i64 = 1000;
+const DARKEST: i64 = 100;
+/// A part of a line shaped by the pen (`Stroke::part`) goes over this many points.
+const PART: usize = 128;
+/// A line shaped by the pen with more points than this is a `long` one. (Ten minutes without lifting the pen.)
+const LONG: usize = 1 << 16;
 /// Undo keeps at most this many steps of a page's ink.
 const UNDO_MAX: usize = 100;
 
@@ -105,13 +115,19 @@ impl Kind {
         }
     }
 
+    /// Drawn freely with the pen, the mouse or a finger (not a shape).
+    pub fn freehand(self) -> bool {
+        matches!(self, Kind::Pen | Kind::Pencil | Kind::Marker | Kind::Highlighter)
+    }
+
     /// Drawn behind the text rather than over it.
     pub fn behind(self) -> bool {
         self == Kind::Highlighter
     }
 }
 
-/// One stroke: its points from the top of the block it belongs to (`anchor`, a block's id), or from the page's top. Its `uid`
+/// One stroke: its points from the top of the block it belongs to (`anchor`, a block's id), or from the page's top, and, when a
+/// pen's pressure shaped it, what it made of the line at each of them (`nibs`; none: a line of an even width). Its `uid`
 /// names this very stroke while Notes runs (the drawn shape of it is kept by that name, canvas.rs); every changed stroke is a
 /// new one.
 #[derive(Clone, Debug)]
@@ -123,7 +139,12 @@ pub struct Stroke {
     pub closed: bool,
     pub anchor: Option<u32>,
     pub pts: Vec<Pos2>,
+    nibs: Vec<Nib>,
     bbox: Rect,
+    /// How far the line reaches from its points, at its widest.
+    reach: f32,
+    /// The pen shaped it and it is see-through.
+    pictured: bool,
     uid: u64,
 }
 
@@ -131,6 +152,7 @@ impl PartialEq for Stroke {
     fn eq(&self, o: &Stroke) -> bool {
         (self.kind, self.colour, self.width, self.fill, self.closed, self.anchor) == (o.kind, o.colour, o.width, o.fill, o.closed, o.anchor)
             && self.pts == o.pts
+            && self.nibs == o.nibs
     }
 }
 
@@ -139,9 +161,20 @@ static UIDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1)
 impl Stroke {
     /// A stroke, its points kept to the quarter point the file keeps.
     pub fn new(kind: Kind, colour: Colour, width: f32, pts: Vec<Pos2>, closed: bool, anchor: Option<u32>) -> Stroke {
-        let mut s = Stroke { kind, colour, width: round2(width), fill: None, closed, anchor, pts, bbox: Rect::NOTHING, uid: 0 };
+        let (nibs, bbox) = (vec![], Rect::NOTHING);
+        let mut s =
+            Stroke { kind, colour, width: round2(width), fill: None, closed, anchor, pts, nibs, bbox, reach: 0.0, pictured: false, uid: 0 };
         s.settle();
         s
+    }
+
+    /// The same stroke shaped by the pen: a nib for each of its points, kept to the hundredths the file keeps (none: even).
+    pub fn with_nibs(mut self, nibs: Vec<Nib>) -> Stroke {
+        debug_assert!(nibs.is_empty() || nibs.len() == self.pts.len());
+        let keep = |v: f32, least: i64, most: i64| ((v * NIB_QUANTUM).round() as i64).clamp(least, most) as f32 / NIB_QUANTUM;
+        self.nibs = nibs.iter().map(|n| Nib { wide: keep(n.wide, 1, WIDEST), dark: keep(n.dark, 1, DARKEST) }).collect();
+        self.settle();
+        self
     }
 
     /// Points quantized and the bounds found again, after the points changed: a new stroke.
@@ -150,6 +183,9 @@ impl Stroke {
             *p = pos2(quant(p.x), quant(p.y));
         }
         self.bbox = Rect::from_points(&self.pts);
+        self.reach = self.dots(1.0).iter().map(|d| d.half * (1.0 + d.soft / 2.0)).fold(self.width / 2.0, f32::max);
+        let see_through = self.ink(Color32::BLACK).a() < 255 || self.nibs.iter().any(|n| n.dark < 1.0);
+        self.pictured = !self.nibs.is_empty() && see_through || self.long();
         self.uid = UIDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -160,6 +196,60 @@ impl Stroke {
 
     pub fn uid(&self) -> u64 {
         self.uid
+    }
+
+    /// How far the line reaches from its points, at its widest.
+    pub fn reach(&self) -> f32 {
+        self.reach
+    }
+
+    /// How far what is drawn of it may lie outside its points' bounds, in the window's points at `scale` (an arrow shorter than its
+    /// head has the head behind it: `arrow_head`).
+    pub fn margin(&self, scale: f32) -> f32 {
+        let reach = self.reach * scale;
+        reach + if self.kind == Kind::Arrow { (reach * 9.0).max(11.5) } else { reach * 3.0 }
+    }
+
+    /// The line as a pen shaped it, at `scale` (none: it is even).
+    pub fn dots(&self, scale: f32) -> Vec<nib::Dot> {
+        nib::dots(self.kind, self.width * scale, self.pts.iter().map(|p| pos2(p.x * scale, p.y * scale)), &self.nibs)
+    }
+
+    /// The pen shaped it and it is shown as a picture (tiles.rs): it is see-through, and as a mere strip (nib.rs) would be darker
+    /// where it lies over itself; or it is `long`.
+    pub fn pictured(&self) -> bool {
+        self.pictured
+    }
+
+    /// It has so many points that they take a while to be made one strip.
+    pub fn long(&self) -> bool {
+        self.nibs.len() > LONG
+    }
+
+    /// Its colour on the page, `text` being the text's.
+    pub fn ink(&self, text: Color32) -> Color32 {
+        self.colour.resolve(text).gamma_multiply(self.kind.alpha())
+    }
+
+    /// In how many parts a line shaped by the pen can be drawn, one after the other (none: it is even).
+    pub fn parts(&self) -> usize {
+        self.nibs.len().saturating_sub(1).div_ceil(PART).max(usize::from(!self.nibs.is_empty()))
+    }
+
+    /// The points of its part `k`: each begins where the one before ends.
+    pub fn part(&self, k: usize) -> &[Pos2] {
+        &self.pts[k * PART..(k * PART + PART + 1).min(self.pts.len())]
+    }
+
+    /// `dots` of its part `k` alone.
+    pub fn part_dots(&self, k: usize, scale: f32) -> Vec<nib::Dot> {
+        let pts = self.part(k).iter().map(|p| pos2(p.x * scale, p.y * scale));
+        nib::dots(self.kind, self.width * scale, pts, &self.nibs[k * PART..])
+    }
+
+    /// Half the line's width between its points `i` and `j`, `t` of the way.
+    fn half(&self, i: usize, j: usize, t: f32) -> f32 {
+        self.width / 2.0 * nib::between(&self.nibs, i, j, t).wide
     }
 
     /// The same stroke filled with `fill` (or not).
@@ -473,6 +563,13 @@ impl Sheet {
         self.undo.pop();
     }
 
+    /// The change since the last checkpoint undone for good.
+    pub fn take_back(&mut self) {
+        if let Some(s) = self.undo.pop() {
+            self.ink = s;
+        }
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -519,6 +616,8 @@ impl Sheet {
                     z: s.closed,
                     a: index(s.anchor),
                     p: encode_points(&s.pts),
+                    v: (!s.nibs.is_empty()).then(|| encode_nibs(&s.nibs, |n| n.wide)),
+                    d: s.nibs.iter().any(|n| n.dark < 1.0).then(|| encode_nibs(&s.nibs, |n| n.dark)),
                 })
                 .collect(),
             l: self
@@ -591,6 +690,12 @@ impl Sheet {
         };
         for s in w.s {
             let mut st = Stroke::new(Kind::parse(&s.k)?, Colour::parse(&s.c)?, s.w, decode_points(&s.p)?, s.z, id(s.a)?);
+            if s.v.is_some() || s.d.is_some() {
+                let nibs = decode_nibs(s.v.as_deref(), s.d.as_deref(), st.pts.len())?;
+                if st.kind.freehand() && !st.kind.behind() && !st.closed {
+                    st = st.with_nibs(nibs);
+                }
+            }
             st.fill = match s.f {
                 Some(f) => Some(Colour::parse(&f)?),
                 None => None,
@@ -652,6 +757,10 @@ struct WStroke {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     a: Option<usize>,
     p: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    v: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    d: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -711,6 +820,57 @@ fn encode_points(pts: &[Pos2]) -> String {
         varint(&mut bytes, y - py);
         (px, py) = (x, y);
     }
+    base64(&bytes)
+}
+
+fn decode_points(s: &str) -> Option<Vec<Pos2>> {
+    let vals = varints(s)?;
+    if vals.len() % 2 != 0 || vals.is_empty() {
+        return None;
+    }
+    let (mut x, mut y) = (0i64, 0i64);
+    Some(
+        vals.chunks(2)
+            .map(|d| {
+                x += d[0];
+                y += d[1];
+                pos2(x as f32 / QUANTUM, y as f32 / QUANTUM)
+            })
+            .collect(),
+    )
+}
+
+/// One value of each nib, as the points are written: the first, then the differences.
+fn encode_nibs(nibs: &[Nib], of: impl Fn(&Nib) -> f32) -> String {
+    let mut bytes = Vec::with_capacity(nibs.len());
+    let mut last = 0i64;
+    for n in nibs {
+        let v = (of(n) * NIB_QUANTUM).round() as i64;
+        varint(&mut bytes, v - last);
+        last = v;
+    }
+    base64(&bytes)
+}
+
+/// The nibs of a stroke of `n` points from its widths and, if it has them, its darknesses; None when either is not whole.
+fn decode_nibs(wide: Option<&str>, dark: Option<&str>, n: usize) -> Option<Vec<Nib>> {
+    let read = |s: &str, most: i64| -> Option<Vec<f32>> {
+        let mut last = 0i64;
+        let vals: Option<Vec<f32>> = varints(s)?
+            .into_iter()
+            .map(|d| {
+                last = last.checked_add(d)?;
+                (1..=most).contains(&last).then_some(last as f32 / NIB_QUANTUM)
+            })
+            .collect();
+        vals.filter(|v| v.len() == n)
+    };
+    let wide = read(wide?, WIDEST)?;
+    let dark = dark.map_or(Some(vec![1.0; n]), |d| read(d, DARKEST))?;
+    Some(wide.into_iter().zip(dark).map(|(wide, dark)| Nib { wide, dark }).collect())
+}
+
+fn base64(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 4 / 3 + 3);
     for c in bytes.chunks(3) {
         let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
@@ -721,7 +881,8 @@ fn encode_points(pts: &[Pos2]) -> String {
     s
 }
 
-fn decode_points(s: &str) -> Option<Vec<Pos2>> {
+/// The numbers written in `s`; None when it is not base64 or ends inside one.
+fn varints(s: &str) -> Option<Vec<i64>> {
     let mut bits = 0u32;
     let mut nbits = 0;
     let mut bytes = Vec::with_capacity(s.len() * 3 / 4);
@@ -749,19 +910,7 @@ fn decode_points(s: &str) -> Option<Vec<Pos2>> {
             shift += 7;
         }
     }
-    if shift != 0 || vals.len() % 2 != 0 || vals.is_empty() {
-        return None;
-    }
-    let (mut x, mut y) = (0i64, 0i64);
-    Some(
-        vals.chunks(2)
-            .map(|d| {
-                x += d[0];
-                y += d[1];
-                pos2(x as f32 / QUANTUM, y as f32 / QUANTUM)
-            })
-            .collect(),
-    )
+    (shift == 0).then_some(vals)
 }
 
 // ---------------------------------------------------------------- blocks: finding them again after an edit
@@ -859,15 +1008,20 @@ fn remap(old: &[u64], new: &[u64], ids: &[u32], next: &mut u32) -> Vec<u32> {
 
 // ---------------------------------------------------------------- geometry
 
-/// How far `p` is from the segment `a`-`b`.
-pub fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+/// How far `p` is from the segment `a`-`b`, and how far along it the nearest place is (0 to 1).
+fn to_segment(p: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
     let ab = b - a;
     let len2 = ab.length_sq();
     if len2 < 1e-6 {
-        return p.distance(a);
+        return (p.distance(a), 0.0);
     }
     let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
-    p.distance(a + ab * t)
+    (p.distance(a + ab * t), t)
+}
+
+/// How far `p` is from the segment `a`-`b`.
+pub fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    to_segment(p, a, b).0
 }
 
 /// Whether `p` is inside the polygon `poly` (even-odd).
@@ -887,8 +1041,7 @@ pub fn inside(poly: &[Pos2], p: Pos2) -> bool {
 /// `top`: its line, or inside it when it is filled.
 pub fn touches(s: &Stroke, top: f32, p: Pos2, r: f32) -> bool {
     let p = p - vec2(0.0, top);
-    let reach = r + s.width / 2.0;
-    if !s.bbox.expand(reach).contains(p) {
+    if !s.bbox.expand(r + s.reach).contains(p) {
         return false;
     }
     if s.fill.is_some() && s.closed && inside(&s.pts, p) {
@@ -896,10 +1049,14 @@ pub fn touches(s: &Stroke, top: f32, p: Pos2, r: f32) -> bool {
     }
     match s.pts.len() {
         0 => false,
-        1 => s.pts[0].distance(p) <= reach,
+        1 => s.pts[0].distance(p) <= r + s.half(0, 0, 0.0),
         n => {
             let segs = if s.closed { n } else { n - 1 };
-            (0..segs).any(|i| dist_to_segment(p, s.pts[i], s.pts[(i + 1) % n]) <= reach)
+            (0..segs).any(|i| {
+                let j = (i + 1) % n;
+                let (d, t) = to_segment(p, s.pts[i], s.pts[j]);
+                d <= r + s.half(i, j, t)
+            })
         }
     }
 }
@@ -911,43 +1068,43 @@ pub fn erase_part(s: &Stroke, top: f32, p: Pos2, r: f32) -> Option<Vec<Stroke>> 
         return None;
     }
     let p = p - vec2(0.0, top);
-    let reach = r + s.width / 2.0;
     // the line in short steps, so a cut falls where the eraser is
     let step = (r / 2.0).max(0.5);
-    let mut pts = s.pts.clone();
-    if s.closed && pts.len() > 2 {
-        pts.push(pts[0]);
-    }
+    let n = s.pts.len();
+    let ends = if s.closed && n > 2 { n } else { n.max(1) - 1 };
     let mut dense = vec![];
-    for w in pts.windows(2) {
-        let n = ((w[0].distance(w[1]) / step).ceil() as usize).max(1);
-        for k in 0..n {
-            dense.push(w[0] + (w[1] - w[0]) * (k as f32 / n as f32));
-        }
+    for i in 0..ends {
+        let j = (i + 1) % n;
+        let (a, b) = (s.pts[i], s.pts[j]);
+        let m = ((a.distance(b) / step).ceil() as usize).max(1);
+        dense.extend((0..m).map(|k| (i, j, k as f32 / m as f32)));
     }
-    if let Some(l) = pts.last() {
-        dense.push(*l);
+    if n > 0 {
+        dense.push((ends % n, ends % n, 0.0));
     }
     let kind = match s.kind {
         Kind::Line | Kind::Arrow | Kind::Rect | Kind::Ellipse => Kind::Pen,
         k => k,
     };
-    let mut pieces = vec![];
-    let mut cur: Vec<Pos2> = vec![];
-    for q in dense {
-        if q.distance(p) <= reach {
-            if cur.len() >= 2 {
-                pieces.push(std::mem::take(&mut cur));
-            }
-            cur.clear();
+    let mut pieces: Vec<(Vec<Pos2>, Vec<Nib>)> = vec![];
+    let mut cur = (vec![], vec![]);
+    for (i, j, t) in dense {
+        let q = s.pts[i] + (s.pts[j] - s.pts[i]) * t;
+        if q.distance(p) <= r + s.half(i, j, t) {
+            pieces.push(std::mem::take(&mut cur));
         } else {
-            cur.push(q);
+            cur.0.push(q);
+            if !s.nibs.is_empty() {
+                cur.1.push(nib::between(&s.nibs, i, j, t));
+            }
         }
     }
-    if cur.len() >= 2 {
-        pieces.push(cur);
-    }
-    Some(pieces.into_iter().map(|pts| Stroke::new(kind, s.colour, s.width, simplify(&pts, 0.2), false, s.anchor)).collect())
+    pieces.push(cur);
+    let stroke = |(pts, nibs): (Vec<Pos2>, Vec<Nib>)| {
+        let (pts, nibs) = if nibs.is_empty() { (simplify(&pts, 0.2), nibs) } else { nib::thinned(&pts, &nibs, 0.2) };
+        Stroke::new(kind, s.colour, s.width, pts, false, s.anchor).with_nibs(nibs)
+    };
+    Some(pieces.into_iter().filter(|p| p.0.len() >= 2).map(stroke).collect())
 }
 
 /// Whether the lasso `poly` takes stroke `s` (whose block's top is `top`): most of its points inside.
@@ -962,8 +1119,14 @@ pub fn lassoed(poly: &[Pos2], s: &Stroke, top: f32) -> bool {
 
 /// The points without the ones a straight line through their neighbours would draw as well (Ramer-Douglas-Peucker, `tol`).
 pub fn simplify(pts: &[Pos2], tol: f32) -> Vec<Pos2> {
+    pts.iter().zip(kept(pts, tol, |_, _, _, _| 0.0)).filter(|(_, k)| *k).map(|(p, _)| *p).collect()
+}
+
+/// Which points `simplify` keeps. `off(i, a, b, t)`: what else of point `i` would be wrong without it, and by how much, with
+/// `a` and `b` the points kept beside it and `t` how far it is between them.
+pub fn kept(pts: &[Pos2], tol: f32, off: impl Fn(usize, usize, usize, f32) -> f32) -> Vec<bool> {
     if pts.len() < 3 {
-        return pts.to_vec();
+        return vec![true; pts.len()];
     }
     let mut keep = vec![false; pts.len()];
     keep[0] = true;
@@ -972,7 +1135,8 @@ pub fn simplify(pts: &[Pos2], tol: f32) -> Vec<Pos2> {
     while let Some((a, b)) = stack.pop() {
         let (mut best, mut at) = (0.0, 0);
         for i in a + 1..b {
-            let d = dist_to_segment(pts[i], pts[a], pts[b]);
+            let (d, t) = to_segment(pts[i], pts[a], pts[b]);
+            let d = d.max(off(i, a, b, t));
             if d > best {
                 (best, at) = (d, i);
             }
@@ -983,7 +1147,7 @@ pub fn simplify(pts: &[Pos2], tol: f32) -> Vec<Pos2> {
             stack.push((at, b));
         }
     }
-    pts.iter().zip(keep).filter(|(_, k)| *k).map(|(p, _)| *p).collect()
+    keep
 }
 
 /// A hand-drawn line made a little smoother (each point with its neighbours), its ends kept.
@@ -1113,7 +1277,7 @@ fn svg_colour(c: Colour, text: Color32, alpha: f32) -> (String, f32) {
 pub fn svg(strokes: &[(&Stroke, f32)], labels: &[(&Label, f32)], text: Color32) -> Option<String> {
     let mut bb = Rect::NOTHING;
     for (s, top) in strokes {
-        bb = bb.union(s.bbox().translate(vec2(0.0, *top)).expand(s.width));
+        bb = bb.union(s.bbox().translate(vec2(0.0, *top)).expand(s.reach * 2.0));
     }
     for (l, top) in labels {
         let at = l.at + vec2(0.0, *top);
@@ -1124,6 +1288,17 @@ pub fn svg(strokes: &[(&Stroke, f32)], labels: &[(&Label, f32)], text: Color32) 
     }
     let bb = bb.expand(4.0);
     let f = |v: f32| format!("{:.2}", v).trim_end_matches('0').trim_end_matches('.').to_string();
+    // (a page has hundreds of thousands of these)
+    let put = |d: &mut String, v: f32| {
+        use std::fmt::Write;
+        let n = (v * 100.0).round() as i64;
+        let (whole, rest, sign) = (n.abs() / 100, n.abs() % 100, if n < 0 { "-" } else { "" });
+        let _ = match (rest, rest % 10) {
+            (0, _) => write!(d, "{sign}{whole} "),
+            (_, 0) => write!(d, "{sign}{whole}.{} ", rest / 10),
+            _ => write!(d, "{sign}{whole}.{rest:02} "),
+        };
+    };
     let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n",
         w = f(bb.width()),
@@ -1132,11 +1307,37 @@ pub fn svg(strokes: &[(&Stroke, f32)], labels: &[(&Label, f32)], text: Color32) 
     let at = |p: Pos2, top: f32| (p.x - bb.min.x, p.y + top - bb.min.y);
     for (s, top) in strokes {
         let (col, op) = svg_colour(s.colour, text, s.kind.alpha());
-        let mut d = String::new();
-        for (k, p) in s.pts.iter().enumerate() {
-            let (x, y) = at(*p, *top);
-            d.push_str(&format!("{}{} {} ", if k == 0 { "M" } else { "L" }, f(x), f(y)));
+        let path = |pts: &[Pos2]| {
+            let mut d = String::new();
+            for (k, p) in pts.iter().enumerate() {
+                let (x, y) = at(*p, *top);
+                d.push_str(if k == 0 { "M" } else { "L" });
+                put(&mut d, x);
+                put(&mut d, y);
+            }
+            d
+        };
+        // SVG has no line of a changing width: even pieces instead, in a group that is see-through as a whole, so that nothing shows
+        // where two meet and a pencil's line is no darker where it crosses itself. (It is made whenever the page is written, so it
+        // has to be cheap, and with the points that a small picture needs.)
+        if !s.nibs.is_empty() {
+            let dark = s.nibs.iter().map(|n| n.dark).sum::<f32>() / s.nibs.len() as f32;
+            let (pts, nibs) = nib::thinned(&s.pts, &s.nibs, 0.4);
+            out.push_str(&format!(
+                "<g fill=\"none\" stroke=\"{col}\" opacity=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n",
+                f(op * dark)
+            ));
+            for (pts, wide) in nib::runs(&pts, &nibs) {
+                let mut d = path(&pts);
+                if let [dot] = pts[..] {
+                    d.push_str(&path(&[dot]).replace('M', "L")); // (a line to its own place)
+                }
+                out.push_str(&format!("<path d=\"{}\" stroke-width=\"{}\"/>\n", d.trim_end(), f(s.width * wide)));
+            }
+            out.push_str("</g>\n");
+            continue;
         }
+        let mut d = path(&s.pts);
         if s.closed {
             d.push('Z');
         }
@@ -1394,5 +1595,118 @@ mod tests {
         assert!(svg.contains("stroke=\"#ff0000\"") && svg.contains("A &amp; &lt;B&gt;") && svg.contains("fill=\"#000000\""), "{svg}");
         assert_eq!(svg.matches("<path").count(), 2, "the line and its head");
         assert!(super::svg(&[], &[], Color32::BLACK).is_none());
+    }
+
+    /// A pen's stroke of `kind` along y 5: thin, thick, thin, and for a pencil light, dark, light.
+    fn pressed(kind: Kind) -> Stroke {
+        let p = pts(&[(0.0, 5.0), (50.0, 5.0), (100.0, 5.0)]);
+        let dark = |d: f32| if kind == Kind::Pencil { d } else { 1.0 };
+        let nibs = [(0.3, 0.25), (4.0, 0.9), (0.3, 0.25)].map(|(wide, d)| Nib { wide, dark: dark(d) });
+        Stroke::new(kind, Colour::Text, 4.0, p, false, Some(1)).with_nibs(nibs.to_vec())
+    }
+
+    /// A page without a pen's strokes is written as it was before there were any, byte for byte; with them, each has its widths
+    /// (and a pencil its darkness) beside its points, and comes back the same.
+    #[test]
+    fn a_pens_line_is_kept_beside_its_points() {
+        let text = "# Map\n\nWords.\n";
+        let mut s = page(text);
+        s.ink.strokes.push(Arc::new(Stroke::new(Kind::Pen, Colour::Text, 2.5, pts(&[(1.0, 2.0), (30.0, 4.25)]), false, Some(1))));
+        let before = "{\"w\":860.0,\"font\":\"Atkinson Hyperlegible\",\"size\":15.5,\"paper\":\"blank\",\"tops\":[0.0,40.0],\"h\":[\"b250bdaa84b78010\",\"1006c3917fab060c\"],\"s\":[{\"k\":\"pen\",\"c\":\"text\",\"w\":2.5,\"a\":1,\"p\":\"CBDoARI\"}]}";
+        assert_eq!(s.page_json(text, 1), before);
+        s.ink.strokes.extend([Kind::Pen, Kind::Pencil, Kind::Marker].map(|k| Arc::new(pressed(k))));
+        let json = s.page_json(text, 1);
+        assert_eq!((json.matches("\"v\":").count(), json.matches("\"d\":").count()), (3, 1), "{json}");
+        let back = Sheet::from_json(&json, false).expect("the page comes back");
+        assert_eq!(back, s);
+        assert_eq!(back.ink.strokes[2].nibs[1], Nib { wide: 4.0, dark: 0.9 });
+        assert!(back.ink.strokes[2].nibs != back.ink.strokes[1].nibs && back.ink.strokes[2] != back.ink.strokes[1]);
+        // a hundred points of a hand's line: two bytes more for each
+        let nibs = |n: &Nib| n.wide;
+        let hand: Vec<Nib> = (0..100).map(|i| Nib { wide: 0.8 + (i as f32 * 0.1).sin() * 0.5, dark: 1.0 }).collect();
+        assert!(encode_nibs(&hand, nibs).len() < 270, "{}", encode_nibs(&hand, nibs).len());
+    }
+
+    #[test]
+    fn a_damaged_line_of_a_pen_is_refused() {
+        let text = "# Map\n\nWords.\n";
+        let mut s = page(text);
+        s.ink.strokes.push(Arc::new(pressed(Kind::Pencil)));
+        let good = s.page_json(text, 1);
+        let wide = |v: &[f32]| encode_nibs(&v.iter().map(|&wide| Nib { wide, dark: 1.0 }).collect::<Vec<_>>(), |n| n.wide);
+        let v = wide(&[0.3, 4.0, 0.3]);
+        let d = wide(&[0.25, 0.9, 0.25]);
+        assert!(good.contains(&format!("\"v\":\"{v}\",\"d\":\"{d}\"")), "{good}");
+        assert!(Sheet::from_json(&good.replace(&v, &wide(&[0.01, 10.0, 10.0])), false).is_some(), "the widest and the thinnest there is");
+        for (what, bad) in [
+            ("a width too few", good.replace(&v, &wide(&[0.3, 4.0]))),
+            ("a width too many", good.replace(&v, &wide(&[0.3; 4]))),
+            ("too wide", good.replace(&v, &wide(&[0.3, 10.01, 0.3]))),
+            ("no width", good.replace(&v, &wide(&[0.3, 0.0, 0.3]))),
+            ("less than none", good.replace(&v, &wide(&[0.3, -1.0, 0.3]))),
+            ("darker than dark", good.replace(&d, &wide(&[0.25, 1.01, 0.25]))),
+            ("a number cut short", good.replace(&d, "/w")),
+            ("not base64", good.replace(&d, "%%%%")),
+            ("a sum past the numbers there are", good.replace(&d, "/v//////////AQ/+//////////8B")),
+            ("darkness without width", good.replace(&format!("\"v\":\"{v}\","), "")),
+        ] {
+            assert_ne!(bad, good, "{what}");
+            assert!(Sheet::from_json(&bad, false).is_none(), "{what}: {bad}");
+        }
+        // on a shape they mean nothing, and are passed over
+        let shape = Sheet::from_json(&good.replace("\"k\":\"pencil\"", "\"k\":\"line\""), false).unwrap();
+        assert!(shape.ink.strokes[0].nibs.is_empty());
+    }
+
+    /// Whatever is done to a pen's stroke, the line stays as the pen made it.
+    #[test]
+    fn a_pens_line_stays_with_its_stroke() {
+        let s = pressed(Kind::Pencil);
+        for t in [s.transformed(pos2(0.0, 0.0), 2.0, vec2(5.0, 0.0)), s.shifted(None, 40.0), s.filled(None), s.clone()] {
+            assert_eq!(t.nibs, s.nibs);
+        }
+        assert!(s.transformed(pos2(0.0, 0.0), 4.0, Vec2::ZERO).reach() > 1.9 * s.reach());
+        // its paragraph gone
+        let mut page = page("# Map\n\nThe river.\n");
+        let river = page.ids()[1];
+        page.ink.strokes.push(Arc::new(s.shifted(Some(river), 0.0)));
+        page.sync("# Map\n", 2);
+        assert_eq!((page.ink.strokes[0].anchor, &page.ink.strokes[0].nibs), (None, &s.nibs));
+        // part of it erased: the rest as thick and as dark as it was there
+        let cut = erase_part(&s, 0.0, pos2(50.0, 5.0), 2.0).unwrap();
+        assert_eq!(cut.len(), 2);
+        for c in &cut {
+            assert_eq!(c.nibs.len(), c.pts.len());
+            for (p, n) in c.pts.iter().zip(&c.nibs) {
+                let k = 1.0 - (p.x - 50.0).abs() / 50.0;
+                assert!((n.wide - (0.3 + 3.7 * k)).abs() < 0.03 && (n.dark - (0.25 + 0.65 * k)).abs() < 0.02, "{p:?} {n:?}");
+            }
+        }
+        // the eraser finds the line where it is thick, and passes beside it where it is thin
+        assert!(touches(&s, 0.0, pos2(50.0, 14.0), 2.0) && !touches(&s, 0.0, pos2(3.0, 14.0), 2.0));
+        assert!((s.reach() - 11.6).abs() < 0.1, "{} (8, and its soft edge)", s.reach());
+    }
+
+    #[test]
+    fn a_pens_line_is_even_pieces_in_an_svg_picture() {
+        let (pen, pencil) = (pressed(Kind::Pen), pressed(Kind::Pencil));
+        let of = |s: &Stroke| svg(&[(s, 0.0)], &[], Color32::BLACK).unwrap();
+        for (s, dark) in [(&pen, "\"1\""), (&pencil, "\"0.")] {
+            let t = of(s);
+            assert!(t.matches("<g ").count() == 1 && t.contains(&format!(" opacity={dark}")) && !t.contains("stroke-opacity"), "{t}");
+            let wide: Vec<f32> =
+                t.split("stroke-width=\"").skip(1).map(|r| r.split('"').next().unwrap().parse::<f32>().unwrap() / s.width).collect();
+            assert!((3..=60).contains(&wide.len()) && wide.len() == t.matches("<path").count(), "{t}");
+            // as wide as the line there, within a step
+            assert!((wide[0] - s.nibs[0].wide).abs() < 0.16 && (wide[wide.len() - 1] - s.nibs[2].wide).abs() < 0.16, "{t}");
+            assert!(wide.windows(2).all(|w| (w[1] - w[0]).abs() < 0.16) && wide.iter().any(|w| *w > 3.8), "{t}");
+            // each piece begins where the one before it ended
+            let ways: Vec<Vec<&str>> =
+                t.split(" d=\"").skip(1).map(|r| r.split('"').next().unwrap().split(['M', 'L']).map(str::trim).collect()).collect();
+            assert!(ways.windows(2).all(|w| w[0].last() == w[1].get(1)), "{t}");
+        }
+        let dot =
+            Stroke::new(Kind::Pencil, Colour::Text, 2.0, vec![pos2(5.0, 5.0)], false, None).with_nibs(vec![Nib { wide: 1.0, dark: 1.0 }]);
+        assert!(of(&dot).contains("stroke-linecap=\"round\"") && of(&dot).matches('L').count() == 1, "{}", of(&dot));
     }
 }

@@ -4,11 +4,18 @@
 //! Each frame the page (page.rs) is laid out first; then this draws over it in the page's own scroll area, in page units
 //! scaled to the window: the paper, the pictures behind the text and the highlighter's strokes go under the text (into a
 //! place page.rs keeps in the painter), the rest over it. A finished stroke is turned into triangles once and kept (by the
-//! stroke, the scale and the text colour): a long page redraws by copying them, and only what is in view is copied. Nothing
-//! is drawn while nothing changes; holding the pen still at the end of a stroke is the one wait (to straighten it).
+//! stroke, the scale and the text colour): a long page redraws by copying them, and only what is in view is copied. Where a pen
+//! has drawn with the pencil, or there is very much ink, it is kept as pictures instead (tiles.rs). Nothing is drawn while
+//! nothing changes; holding the pen still at the end of a stroke is the one wait (to straighten it).
+//!
+//! A pen that is read as one (pen.rs) gives its pressure and tilt with each of its moves: they shape the Pen's, the Pencil's
+//! and the Marker's line (nib.rs). The mouse's and a finger's line is even, and so is every tool's along the ruler.
 
 use crate::ink::{self, Colour, Kind, Label, Paper, Picture, Place, Sheet, Stroke};
+use crate::nib::{self, Nib};
 use crate::page::Laid;
+use crate::pen::{InHand, Press};
+use crate::tiles::{self, Growing, Tiles};
 use eframe::egui::{
     self,
     epaint::{Mesh, PathShape, PathStroke, TessellationOptions, Tessellator, Vertex},
@@ -51,8 +58,8 @@ pub enum Tool {
 impl Tool {
     /// Each tool, its name on the toolbar and what it does.
     pub const ALL: [(Tool, &'static str, &'static str); 12] = [
-        (Tool::Pen, "Pen", "Pen: an even line"),
-        (Tool::Pencil, "Pencil", "Pencil: a thinner, lighter line"),
+        (Tool::Pen, "Pen", "Pen: a line that a pen makes thicker as you press harder"),
+        (Tool::Pencil, "Pencil", "Pencil: a thinner, lighter line; with a pen, darker as you press harder and broad when you tilt it"),
         (Tool::Marker, "Marker", "Marker: a broad line"),
         (Tool::Highlighter, "Highlighter", "Highlighter: a broad see-through line under the text"),
         (Tool::Eraser, "Eraser", "Eraser: whole strokes, or the part of a stroke it passes over"),
@@ -158,28 +165,47 @@ pub struct Tools {
     /// The eraser takes whole strokes (else the part it passes over).
     pub whole: bool,
     pub ruler: Option<Ruler>,
+    /// The pen's eraser end is near: it erases, whichever tool is chosen.
+    pub flipped: bool,
 }
 
 impl Default for Tools {
     fn default() -> Tools {
-        Tools { tool: Tool::Pen, colour: Colour::Text, size: 1, whole: true, ruler: None }
+        Tools { tool: Tool::Pen, colour: Colour::Text, size: 1, whole: true, ruler: None, flipped: false }
     }
 }
 
-/// What the page is drawn with this frame: the Draw switch, whether the press now is a finger (and fingers draw), and which
-/// press it is.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Input {
+impl Tools {
+    /// The tool in hand: the one chosen, or the Eraser while the pen is turned round.
+    pub fn in_hand(&self) -> Tool {
+        if self.flipped {
+            Tool::Eraser
+        } else {
+            self.tool
+        }
+    }
+}
+
+/// What the page is drawn with this frame: the Draw switch, whether the press now is a finger (and fingers draw), which press
+/// it is, whether the one before was the hand's (`Touches::palm`), and the pen.
+#[derive(Clone, Copy, Debug)]
+pub struct Input<'a> {
     pub draw: bool,
     pub finger: bool,
     pub finger_draws: bool,
     pub gesture: u64,
+    pub palm: bool,
+    pub pen: &'a InHand,
 }
 
 enum Live {
     Ink {
         kind: Kind,
         pts: Vec<Pos2>,
+        /// What the pen makes of the line at each point (none: it is even).
+        nibs: Vec<Nib>,
+        /// The line as drawn so far, when it is see-through.
+        growing: Growing,
         still_at: Pos2,
         still_since: f64,
         straight: Option<Kind>,
@@ -222,6 +248,21 @@ struct Writing {
     focus: bool,
 }
 
+/// The strokes' triangles, by the stroke, with the scale, the pixels and the text colour they were made for.
+type Kept = HashMap<u64, ((u32, u32, Color32), Arc<Mesh>)>;
+
+/// One layer of the page's ink as it is drawn: the strokes' triangles or, where those do not do, pictures.
+#[derive(Default)]
+struct Layer {
+    cache: Kept,
+    tiles: Tiles,
+    /// The selection's own while it is moved.
+    held: Tiles,
+    /// More than `MANY` corners were in view; and more than `MOST`.
+    many: bool,
+    most: bool,
+}
+
 /// A tab's drawing as it goes: the stroke being drawn, the selection, a label being written, the strokes' shapes kept, and
 /// where the page was last laid out.
 #[derive(Default)]
@@ -236,7 +277,11 @@ pub struct Canvas {
     pic_move: Option<(usize, Vec2)>,
     pic_scale: Option<(usize, f32)>,
     writing: Option<Writing>,
-    cache: HashMap<u64, (u64, Arc<Mesh>)>,
+    /// The pointer is over the page itself (no menu or box between).
+    over: bool,
+    /// The ink under the text and over it.
+    back: Layer,
+    front: Layer,
     /// The page's column, its scale and the part in view (screen), as last laid out.
     pub view: Option<(Rect, f32, Rect)>,
 }
@@ -280,7 +325,7 @@ pub struct Outcome {
 pub fn extent(sheet: &Sheet) -> f32 {
     let mut bottom: f32 = 0.0;
     for s in &sheet.ink.strokes {
-        bottom = bottom.max(sheet.origin(s.anchor) + s.bbox().max.y + s.width);
+        bottom = bottom.max(sheet.origin(s.anchor) + s.bbox().max.y + s.reach() * 2.0);
     }
     for l in &sheet.ink.labels {
         bottom = bottom.max(sheet.origin(l.anchor) + l.at.y + l.size * 1.5);
@@ -308,6 +353,19 @@ pub fn floats(sheet: &Sheet) -> Vec<crate::page::Float> {
         .collect()
 }
 
+/// So many corners of triangles in view are copied in each frame; a page with more is kept as pictures, which cost nothing more in
+/// a frame however much ink there is.
+const MANY: usize = 1 << 20;
+/// Never more than this in a frame's layer, not even until the pictures are done. All that egui draws in a frame goes into one
+/// buffer for the corners (20 bytes each) and one for the triangles (as much), of 256 MiB at the most, which it doubles when it
+/// needs more: past 128 MiB the program could end. This is 50 for each layer.
+const MOST: usize = 5 << 19;
+
+/// What `m` counts for that. (A corner is in few triangles; a file from elsewhere is not asked to keep to that.)
+fn size_of(m: &Mesh) -> usize {
+    m.vertices.len().max(m.indices.len() / 5)
+}
+
 /// Copies `m` into `out`, moved by `d`.
 fn append_moved(out: &mut Mesh, m: &Mesh, d: Vec2) {
     let base = out.vertices.len() as u32;
@@ -315,11 +373,16 @@ fn append_moved(out: &mut Mesh, m: &Mesh, d: Vec2) {
     out.vertices.extend(m.vertices.iter().map(|v| Vertex { pos: v.pos + d, ..*v }));
 }
 
-/// The triangles of stroke `s` at `scale` (screen points from its block's top-left), the text colour being `text`.
+/// The triangles of stroke `s` at `scale` (screen points from its block's top-left), the text colour being `text`. (A see-through
+/// line that a pen shaped is darker in them where it crosses itself.)
 fn mesh_of(s: &Stroke, scale: f32, text: Color32, ppp: f32) -> Mesh {
     let mut tess = Tessellator::new(ppp, TessellationOptions::default(), [1, 1], vec![]);
     let mut mesh = Mesh::default();
-    let colour = s.colour.resolve(text).gamma_multiply(s.kind.alpha());
+    let colour = s.ink(text);
+    let dots = s.dots(scale);
+    if !dots.is_empty() {
+        return nib::strip(&dots, colour, 1.0 / ppp);
+    }
     let pts: Vec<Pos2> = s.pts.iter().map(|p| pos2(p.x * scale, p.y * scale)).collect();
     let w = (s.width * scale).max(0.6);
     if let (Some(f), true) = (s.fill, s.closed && pts.len() >= 3) {
@@ -404,7 +467,7 @@ fn selection_rect(sheet: &Sheet, cv: &Canvas) -> Rect {
     let mut r = Rect::NOTHING;
     for &k in &cv.sel {
         if let Some(s) = sheet.ink.strokes.get(k) {
-            r = r.union(s.bbox().translate(vec2(0.0, sheet.origin(s.anchor))).expand(s.width / 2.0));
+            r = r.union(s.bbox().translate(vec2(0.0, sheet.origin(s.anchor))).expand(s.reach()));
         }
     }
     for &k in &cv.sel_labels {
@@ -427,13 +490,14 @@ fn anchor_for(sheet: &Sheet, y: f32) -> (Option<u32>, f32) {
     }
 }
 
-/// A stroke drawn at `abs` (page units from the page's top) added to the page, belonging to the block it begins in.
-fn add_stroke(sheet: &mut Sheet, kind: Kind, colour: Colour, width: f32, abs: Vec<Pos2>, closed: bool) {
+/// A stroke drawn at `abs` (page units from the page's top; `nibs`: as a pen shaped it) added to the page, belonging to the
+/// block it begins in.
+fn add_stroke(sheet: &mut Sheet, kind: Kind, colour: Colour, width: f32, abs: Vec<Pos2>, nibs: Vec<Nib>, closed: bool) {
     let Some(first) = abs.first() else { return };
     let (anchor, top) = anchor_for(sheet, first.y);
     let pts = abs.into_iter().map(|p| p - vec2(0.0, top)).collect();
     sheet.checkpoint();
-    sheet.ink.strokes.push(Arc::new(Stroke::new(kind, colour, width, pts, closed, anchor)));
+    sheet.ink.strokes.push(Arc::new(Stroke::new(kind, colour, width, pts, closed, anchor).with_nibs(nibs)));
 }
 
 /// The eraser at `p` (page units), reaching `r`.
@@ -502,6 +566,8 @@ pub fn show(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, 
     if input.draw {
         handle(ui, laid, sheet, cv, tools, input, &mut out);
     } else {
+        // (what is rubbed out is off the page already)
+        out.changed = matches!(cv.live, Some(Live::Erase { any: true, .. }));
         cv.live = None;
         cv.sel.clear();
         cv.sel_labels.clear();
@@ -513,6 +579,53 @@ pub fn show(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, 
     out
 }
 
+/// What of this frame's input draws: how the pen is pressed where it comes down (none: not the pen's press), and the moves
+/// while it is `down`, each with its press (a hand coming down or lifting leaves no hook at a stroke's ends). `presses`: one
+/// for each move (`InHand::moves`).
+fn drawn(events: &[egui::Event], presses: &[Option<Press>], mut down: bool) -> (Option<Press>, Vec<(Pos2, Option<Press>)>) {
+    let mut presses = presses.iter().copied();
+    let (mut now, mut start, mut out) = (None, None, vec![]);
+    for e in events {
+        match e {
+            egui::Event::PointerMoved(p) => {
+                now = presses.next().flatten();
+                if down {
+                    out.push((*p, now));
+                }
+            }
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => {
+                down = *pressed;
+                if down {
+                    start = now;
+                    out.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    (start, out)
+}
+
+/// What `press` makes of a line of `kind` (none: it stays even).
+fn nib_of(kind: Kind, press: Option<Press>) -> Option<Nib> {
+    let p = press?;
+    Nib::of(kind, p.hard?, p.tilt)
+}
+
+/// What the hand was doing on the page when the pen came near leaves no mark.
+fn take_back(sheet: &mut Sheet, cv: &mut Canvas, tools: &mut Tools, out: &mut Outcome) {
+    match cv.live.take() {
+        // (it may have been written meanwhile without what is back now)
+        Some(Live::Erase { any, .. }) => {
+            sheet.take_back();
+            out.changed |= any;
+        }
+        Some(Live::Ruler { was, .. }) => tools.ruler = Some(was),
+        _ => {}
+    }
+    (cv.pic_move, cv.pic_scale) = (None, None);
+}
+
 /// The pen's work this frame.
 fn handle(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, tools: &mut Tools, input: Input, out: &mut Outcome) {
     let (o, s) = (laid.column.min, laid.scale);
@@ -520,10 +633,13 @@ fn handle(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, to
     let clip = ui.clip_rect();
     let id = ui.scope_id().with("notes-ink");
     let resp = ui.interact(clip, id, Sense::click_and_drag()).accessible_name("Page to draw on");
-    let (down, press, latest, moves, delta, time) = ui.input(|i| {
-        let moves: Vec<Pos2> = i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(p) = e { Some(*p) } else { None }).collect();
-        (i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.latest_pos(), moves, i.pointer.delta(), i.time)
-    });
+    cv.over = resp.contains_pointer();
+    if input.palm {
+        take_back(sheet, cv, tools, out);
+    }
+    let (start, moves) = ui.input(|i| drawn(&i.events, &input.pen.moves, cv.live.is_some()));
+    let (down, press, latest, delta, time) =
+        ui.input(|i| (i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.latest_pos(), i.pointer.delta(), i.time));
     // a press of its own (the pen after a finger): what was going on ends here
     if cv.gesture != input.gesture {
         cv.gesture = input.gesture;
@@ -535,16 +651,16 @@ fn handle(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, to
     let finger_only = input.finger && !input.finger_draws;
     if cv.live.is_none() && down && resp.is_pointer_button_down_on() {
         if let Some(p) = press.or(latest) {
-            if !finger_only && cv.writing.is_some() && tools.tool != Tool::Text {
+            if !finger_only && cv.writing.is_some() && tools.in_hand() != Tool::Text {
                 commit_label(sheet, cv, tools, out);
             }
-            cv.live = if finger_only { Some(Live::Scroll) } else { begin(sheet, cv, tools, to_page(p), s, time) };
+            cv.live = if finger_only { Some(Live::Scroll) } else { begin(sheet, cv, tools, to_page(p), start, s, time) };
         }
     }
-    let mut points: Vec<Pos2> = moves.into_iter().map(to_page).collect();
+    let mut points: Vec<(Pos2, Option<Press>)> = moves.into_iter().map(|(p, press)| (to_page(p), press)).collect();
     if points.is_empty() {
         if let (true, Some(p)) = (down, latest) {
-            points.push(to_page(p));
+            points.push((to_page(p), None));
         }
     }
     if matches!(cv.live, Some(Live::Scroll)) {
@@ -552,17 +668,18 @@ fn handle(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, to
             ui.scroll_with_delta_animation(delta, egui::style::ScrollAnimation::none());
         }
     } else if cv.live.is_some() {
-        for p in points {
-            update(sheet, cv, tools, p, s, time);
+        for (p, press) in points {
+            update(sheet, cv, tools, p, press, s, time);
         }
     }
     // held still at the end of a stroke: straightened
-    if let Some(Live::Ink { pts, still_since, straight, kind, .. }) = &mut cv.live {
+    if let Some(Live::Ink { pts, nibs, still_since, straight, kind, .. }) = &mut cv.live {
         if down && straight.is_none() && pts.len() >= 3 {
             let held = time - *still_since;
             if held >= HOLD {
                 let (k, p, _) = ink::straighten(pts);
                 *pts = p;
+                nibs.clear();
                 *straight = Some(k);
                 if k != Kind::Line {
                     *kind = k;
@@ -578,7 +695,7 @@ fn handle(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, to
     // a tap: fill a shape, or write a label
     if resp.clicked() && !finger_only {
         if let Some(p) = resp.interact_pointer_pos().map(to_page) {
-            match tools.tool {
+            match tools.in_hand() {
                 Tool::Fill => fill_at(sheet, tools, p, out),
                 Tool::Text => {
                     commit_label(sheet, cv, tools, out);
@@ -626,7 +743,7 @@ fn handle(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, to
     }
 }
 
-fn begin(sheet: &mut Sheet, cv: &mut Canvas, tools: &Tools, p: Pos2, s: f32, time: f64) -> Option<Live> {
+fn begin(sheet: &mut Sheet, cv: &mut Canvas, tools: &Tools, p: Pos2, press: Option<Press>, s: f32, time: f64) -> Option<Live> {
     // the ruler moves (by its middle) or turns (by its knob) under any tool
     if let Some(r) = tools.ruler {
         if r.knob().distance(p) * s <= 18.0 {
@@ -642,10 +759,12 @@ fn begin(sheet: &mut Sheet, cv: &mut Canvas, tools: &Tools, p: Pos2, s: f32, tim
         (Some(r), Some(side)) => r.onto(p, side),
         _ => p,
     };
-    match tools.tool {
+    match tools.in_hand() {
         Tool::Pen | Tool::Pencil | Tool::Marker | Tool::Highlighter => {
             let p = on_edge(p);
-            Some(Live::Ink { kind: tools.tool.kind()?, pts: vec![p], still_at: p, still_since: time, straight: None, edge })
+            let kind = tools.tool.kind()?;
+            let nibs = nib_of(kind, press.filter(|_| edge.is_none())).into_iter().collect();
+            Some(Live::Ink { kind, pts: vec![p], nibs, growing: Growing::default(), still_at: p, still_since: time, straight: None, edge })
         }
         Tool::Line | Tool::Arrow | Tool::Rect | Tool::Ellipse => {
             let p = on_edge(p);
@@ -677,10 +796,10 @@ fn begin(sheet: &mut Sheet, cv: &mut Canvas, tools: &Tools, p: Pos2, s: f32, tim
     }
 }
 
-fn update(sheet: &mut Sheet, cv: &mut Canvas, tools: &mut Tools, p: Pos2, s: f32, time: f64) {
+fn update(sheet: &mut Sheet, cv: &mut Canvas, tools: &mut Tools, p: Pos2, press: Option<Press>, s: f32, time: f64) {
     let Some(live) = &mut cv.live else { return };
     match live {
-        Live::Ink { pts, still_at, still_since, straight, edge, .. } => {
+        Live::Ink { kind, pts, nibs, still_at, still_since, straight, edge, .. } => {
             let p = match (tools.ruler, *edge) {
                 (Some(r), Some(side)) => r.onto(p, side),
                 _ => p,
@@ -697,8 +816,13 @@ fn update(sheet: &mut Sheet, cv: &mut Canvas, tools: &mut Tools, p: Pos2, s: f32
                 }
                 Some(_) => {}
                 None => {
+                    let nib = nib_of(*kind, press);
                     if pts.last().is_none_or(|l| l.distance(p) * s >= 0.75) {
                         pts.push(p);
+                        nibs.extend(nibs.last().copied().map(|l| nib.unwrap_or(l)));
+                    } else if let (Some(l), Some(n)) = (nibs.last_mut(), nib) {
+                        // pressed harder in one place
+                        *l = Nib { wide: l.wide.max(n.wide), dark: l.dark.max(n.dark) };
                     }
                 }
             }
@@ -747,22 +871,26 @@ fn update(sheet: &mut Sheet, cv: &mut Canvas, tools: &mut Tools, p: Pos2, s: f32
 fn finish(sheet: &mut Sheet, cv: &mut Canvas, tools: &Tools, s: f32, out: &mut Outcome) {
     let Some(live) = cv.live.take() else { return };
     match live {
-        Live::Ink { kind, pts, straight, .. } => {
-            let (pts, closed) = match straight {
-                Some(Kind::Line) | None if pts.len() < 2 => (vec![pts[0], pts[0]], false),
-                Some(Kind::Line) => (pts, false),
-                Some(_) => (pts, true),
-                None => (ink::simplify(&ink::smooth(&pts), 0.25 / s.max(0.1)), false),
+        Live::Ink { kind, pts, nibs, straight, .. } => {
+            let (pts, nibs, closed) = match straight {
+                Some(Kind::Line) | None if pts.len() < 2 => (vec![pts[0]; 2], nibs.repeat(2), false),
+                Some(Kind::Line) => (pts, nibs, false),
+                Some(_) => (pts, nibs, true),
+                None if nibs.is_empty() => (ink::simplify(&ink::smooth(&pts), 0.25 / s.max(0.1)), nibs, false),
+                None => {
+                    let (pts, nibs) = nib::refine(&pts, &nibs, s);
+                    (pts, nibs, false)
+                }
             };
             let tool = Tool::ALL.iter().map(|t| t.0).find(|t| t.kind() == Some(kind)).unwrap_or(tools.tool);
             let w = width(if matches!(kind, Kind::Rect | Kind::Ellipse) { tools.tool } else { tool }, tools.size);
-            add_stroke(sheet, kind, tools.colour, w, pts, closed);
+            add_stroke(sheet, kind, tools.colour, w, pts, nibs, closed);
             out.changed = true;
         }
         Live::Shape { kind, a, b, .. } => {
             if a.distance(b) * s >= 2.0 {
                 let (pts, closed) = shape_points(kind, a, b);
-                add_stroke(sheet, kind, tools.colour, width(tools.tool, tools.size), pts, closed);
+                add_stroke(sheet, kind, tools.colour, width(tools.tool, tools.size), pts, vec![], closed);
                 out.changed = true;
             }
         }
@@ -820,6 +948,181 @@ fn fill_at(sheet: &mut Sheet, tools: &Tools, p: Pos2, out: &mut Outcome) {
     }
 }
 
+/// The page's ink as it is to be drawn now: the page's top-left on the screen, screen points to a page's point, pixels to a screen's
+/// point, the text's colour, the part in view, and what is selected and how it is being moved (about where, how much larger,
+/// how far).
+struct Ink<'a> {
+    sheet: &'a Sheet,
+    o: Pos2,
+    s: f32,
+    ppp: f32,
+    text: Color32,
+    clip: Rect,
+    moving: Option<(Pos2, f32, Vec2)>,
+    sel: &'a [usize],
+}
+
+/// `p` moved to where whole pixels begin (a picture is sharp there, and it is where the text is put too).
+fn on_pixels(p: Pos2, ppp: f32) -> Pos2 {
+    ((p.to_vec2() * ppp).round() / ppp).to_pos2()
+}
+
+impl Ink<'_> {
+    /// The layer's strokes with their numbers, and the tops of their blocks.
+    fn strokes(&self, behind: bool) -> impl Iterator<Item = (usize, &Arc<Stroke>, Vec2)> {
+        let of_it = self.sheet.ink.strokes.iter().enumerate().filter(move |(_, s)| s.kind.behind() == behind);
+        of_it.map(|(k, s)| (k, s, vec2(0.0, self.sheet.origin(s.anchor))))
+    }
+
+    fn moves(&self, k: usize) -> bool {
+        self.moving.is_some() && self.sel.contains(&k)
+    }
+
+    /// Where the page's top-left is on whole pixels, for what is being `moved` or for the rest, and how much larger that is.
+    fn origin(&self, moved: bool) -> (Pos2, f32) {
+        let (pivot, f, d) = self.moving.filter(|_| moved).unwrap_or((Pos2::ZERO, 1.0, Vec2::ZERO));
+        (on_pixels(self.o + (pivot.to_vec2() * (1.0 - f) + d) * self.s, self.ppp), f)
+    }
+}
+
+/// The triangles of `s` made once, for as long as they look the same.
+fn mesh_kept(cache: &mut Kept, s: &Stroke, ink: &Ink) -> Arc<Mesh> {
+    let look = (ink.s.to_bits(), ink.ppp.to_bits(), ink.text);
+    match cache.get(&s.uid()) {
+        Some((k, m)) if *k == look => m.clone(),
+        _ => {
+            let m = Arc::new(mesh_of(s, ink.s, ink.text, ink.ppp));
+            cache.insert(s.uid(), (look, m.clone()));
+            m
+        }
+    }
+}
+
+impl Layer {
+    /// The layer as shapes, each with the part of the window it is for.
+    fn draw(&mut self, ctx: &egui::Context, ink: &Ink, behind: bool) -> Vec<(Rect, Shape)> {
+        // (strokes out of view keep their triangles while they are on the page; gone ones go)
+        let there: std::collections::HashSet<u64> = ink.strokes(behind).map(|(_, s, _)| s.uid()).collect();
+        self.cache.retain(|u, _| there.contains(u));
+        if !self.many && !ink.strokes(behind).any(|(_, s, _)| s.pictured()) {
+            if let Some(m) = self.triangles(ink, ink.o, ink.clip, MANY, ink.strokes(behind)) {
+                (self.tiles, self.held) = Default::default();
+                return if m.is_empty() { vec![] } else { vec![(ink.clip, Shape::mesh(m))] };
+            }
+            self.many = true;
+        }
+        // what is made larger or smaller by its corner is triangles, as it will be when it is let go: a line's width does not grow as
+        // its length does
+        let moved = || ink.strokes(behind).filter(|(k, ..)| ink.moves(*k));
+        let resized = match ink.moving {
+            Some((_, f, _)) if f != 1.0 && !moved().any(|(_, s, _)| s.long()) => {
+                self.triangles(ink, ink.origin(false).0, ink.clip, MANY, moved())
+            }
+            _ => None,
+        };
+        let left = [false, true].map(|moved| match (moved, &resized) {
+            (true, Some(_)) => {
+                self.held = Tiles::default();
+                None
+            }
+            _ => self.pictures(ctx, ink, behind, moved),
+        });
+        if left == [None, None] {
+            self.cache.clear();
+        }
+        let (mut shapes, mut room) = (vec![], MOST);
+        for (moved, left) in [false, true].into_iter().zip(left) {
+            let (o, f) = ink.origin(moved);
+            let to = |p: Pos2| o + p.to_vec2() * f / ink.ppp;
+            // (what is under the text goes into one place of its own, and is not cut)
+            let mut left = left.map(|r| if behind { Rect::EVERYTHING } else { r }).filter(|_| !self.most);
+            if let Some(r) = left {
+                // what is not done in this frame is triangles until then
+                let part = Rect::from_min_max(to(r.min), to(r.max)).intersect(ink.clip);
+                let strokes = ink.strokes(behind).filter(|(k, ..)| ink.moves(*k) == moved);
+                match self.triangles(ink, ink.origin(false).0, part, room, strokes) {
+                    Some(m) => {
+                        room = room.saturating_sub(size_of(&m));
+                        shapes.push((part, Shape::mesh(m)));
+                    }
+                    None => (self.most, left) = (true, None),
+                }
+            }
+            let tiles = if moved { &self.held } else { &self.tiles };
+            shapes.extend(tiles.shapes(left, to).into_iter().map(|s| (ink.clip, s)));
+        }
+        shapes.extend(resized.map(|m| (ink.clip, Shape::mesh(m))));
+        shapes
+    }
+
+    /// The strokes in view as pictures, those being moved apart from the others, worked on for a frame's time. What is not done yet.
+    fn pictures(&mut self, ctx: &egui::Context, ink: &Ink, behind: bool, moved: bool) -> Option<Rect> {
+        let Layer { cache, tiles, held, .. } = self;
+        let tiles = if moved { held } else { tiles };
+        if moved && ink.moving.is_none() {
+            *tiles = Tiles::default();
+            return None;
+        }
+        let ((o, f), scale) = (ink.origin(moved), ink.s * ink.ppp);
+        let px = |r: Rect, o: Pos2, f: f32| {
+            let at = |p: Pos2| ((p - o) / f * ink.ppp).to_pos2();
+            Rect::from_min_max(at(r.min), at(r.max))
+        };
+        let mut seen = px(ink.clip, o, f);
+        if f < 1.0 {
+            // (made much smaller by its corner it would have the whole page in view: what was near the window before does)
+            seen = seen.intersect(px(ink.clip.expand2(ink.clip.size() / 2.0), ink.origin(false).0, 1.0));
+        }
+        if !seen.is_positive() {
+            // (none of it: what is in view now was far from the window before)
+            *tiles = Tiles::default();
+            return None;
+        }
+        let area = Tiles::area(seen);
+        let strokes = ink.strokes(behind).filter(|(k, ..)| ink.moves(*k) == moved);
+        let items = strokes.map(|(_, st, top)| tiles::Item::new(st, top * scale, scale, ink.ppp));
+        let items: Vec<tiles::Item> = items.filter(|i| i.bounds.intersects(area)).collect();
+        let mut mesh = |s: &Stroke| mesh_kept(cache, s, ink);
+        tiles.fill(ctx, seen, &items, tiles::Look { scale, ppp: ink.ppp, text: ink.text, mesh: &mut mesh })
+    }
+
+    /// Those of `strokes` that lie on `part` of the window as triangles: each made once, copied where its block is now (the page's
+    /// top-left being at `o`). None when they are more than `most` (`size_of`).
+    fn triangles<'a>(
+        &mut self,
+        ink: &Ink,
+        o: Pos2,
+        part: Rect,
+        most: usize,
+        strokes: impl Iterator<Item = (usize, &'a Arc<Stroke>, Vec2)>,
+    ) -> Option<Mesh> {
+        let mut out = Mesh::default();
+        // (a long one is there as its pictures get done)
+        for (k, st, mut top) in strokes.filter(|(_, s, _)| !s.long()) {
+            let to_screen = |p: Pos2| o + p.to_vec2() * ink.s;
+            let mut scaled = None;
+            if let (Some((pivot, f, d)), true) = (ink.moving, ink.moves(k)) {
+                if f == 1.0 {
+                    top += d;
+                } else {
+                    scaled = Some(mesh_of(&st.transformed(pivot - top, f, d), ink.s, ink.text, ink.ppp));
+                }
+            }
+            let r = Rect::from_min_max(to_screen(st.bbox().min + top), to_screen(st.bbox().max + top)).expand(st.margin(ink.s));
+            let mesh = match scaled {
+                Some(m) => Arc::new(m),
+                None if !r.intersects(part) => continue,
+                None => mesh_kept(&mut self.cache, st, ink),
+            };
+            if size_of(&out) + size_of(&mesh) > most {
+                return None;
+            }
+            append_moved(&mut out, &mesh, to_screen(top.to_pos2()).to_vec2());
+        }
+        Some(out)
+    }
+}
+
 /// The paper, the pictures, the ink, the labels, the selection, the stroke being drawn and the ruler.
 #[allow(clippy::too_many_arguments)]
 fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Tools, input: Input, pal: &Palette) {
@@ -829,12 +1132,6 @@ fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Too
     let painter = ui.painter();
     let text = pal.text;
     let ppp = ui.ctx().pixels_per_point();
-    let key = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (s.to_bits(), text.to_array(), ppp.to_bits()).hash(&mut h);
-        h.finish()
-    };
     let mut under: Vec<Shape> = vec![];
     // the paper, over the page's width and the part in view
     if sheet.paper != Paper::Blank {
@@ -889,48 +1186,19 @@ fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Too
             over.push(shape);
         }
     }
-    // the ink: each stroke's triangles made once, copied where its block is now
-    let (mut front, mut back) = (Mesh::default(), Mesh::default());
+    // the ink
     let moving = match &cv.live {
         Some(Live::Move { from, to }) => Some((*from, 1.0, *to - *from)),
         Some(Live::Scale { pivot, from, to }) => Some((*pivot, scale_of(*pivot, *from, *to), Vec2::ZERO)),
         _ => None,
     };
-    let mut seen = std::collections::HashSet::new();
-    for (k, st) in sheet.ink.strokes.iter().enumerate() {
-        let top = sheet.origin(st.anchor);
-        let target = if st.kind.behind() { &mut back } else { &mut front };
-        if let (Some((pivot, f, d)), true) = (moving, cv.sel.contains(&k)) {
-            let t = st.transformed(pivot - vec2(0.0, top), f, d);
-            append_moved(target, &mesh_of(&t, s, text, ppp), (o - Pos2::ZERO) + vec2(0.0, top * s));
-            continue;
-        }
-        let r =
-            Rect::from_min_max(to_screen(st.bbox().min + vec2(0.0, top)), to_screen(st.bbox().max + vec2(0.0, top))).expand(st.width * s);
-        if !r.intersects(clip) {
-            continue;
-        }
-        seen.insert(st.uid());
-        let mesh = match cv.cache.get(&st.uid()) {
-            Some((k2, m)) if *k2 == key => m.clone(),
-            _ => {
-                let m = Arc::new(mesh_of(st, s, text, ppp));
-                cv.cache.insert(st.uid(), (key, m.clone()));
-                m
-            }
-        };
-        append_moved(target, &mesh, (o - Pos2::ZERO) + vec2(0.0, top * s));
-    }
-    // strokes out of view keep their shapes while they are on the page; gone ones go
-    let live: std::collections::HashSet<u64> = sheet.ink.strokes.iter().map(|s| s.uid()).collect();
-    cv.cache.retain(|u, _| live.contains(u));
-    if !back.is_empty() {
-        under.push(Shape::mesh(back));
-    }
+    let ink = Ink { sheet, o, s, ppp, text, clip, moving, sel: &cv.sel };
+    under.extend(cv.back.draw(ui.ctx(), &ink, true).into_iter().map(|(_, s)| s));
+    let front = cv.front.draw(ui.ctx(), &ink, false);
     painter.set(laid.behind, Shape::Vec(under));
     painter.extend(over);
-    if !front.is_empty() {
-        painter.add(Shape::mesh(front));
+    for (part, s) in front {
+        painter.with_clip_rect(part).add(s);
     }
     // labels
     for (k, l) in sheet.ink.labels.iter().enumerate() {
@@ -959,11 +1227,25 @@ fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Too
     }
     // what is being drawn
     let colour = tools.colour.resolve(text);
-    match &cv.live {
-        Some(Live::Ink { kind, pts, straight, .. }) => {
+    match &mut cv.live {
+        Some(Live::Ink { kind, pts, nibs, growing, straight, .. }) => {
             let closed = matches!(straight, Some(Kind::Rect | Kind::Ellipse));
             let w = width(Tool::ALL.iter().map(|t| t.0).find(|t| t.kind() == Some(*kind)).unwrap_or(tools.tool), tools.size);
-            painter.add(live_shape(*kind, colour, w * s, pts.iter().map(|p| to_screen(*p)).collect(), closed));
+            if !nibs.is_empty() {
+                // the line as it will be kept
+                let (pts, nibs) = nib::refine(pts, nibs, s);
+                let colour = colour.gamma_multiply(kind.alpha());
+                if colour.a() < 255 {
+                    let o = on_pixels(o, ppp);
+                    let line = nib::dots(*kind, w * s * ppp, pts.into_iter().map(|p| (p.to_vec2() * s * ppp).to_pos2()), &nibs);
+                    growing.show(painter, &line, colour, |p| o + p.to_vec2() / ppp);
+                } else {
+                    let line = nib::dots(*kind, w * s, pts.into_iter().map(to_screen), &nibs);
+                    painter.add(Shape::mesh(nib::strip(&line, colour, 1.0 / ppp)));
+                }
+            } else {
+                painter.add(live_shape(*kind, colour, w * s, pts.iter().map(|p| to_screen(*p)).collect(), closed));
+            }
         }
         Some(Live::Shape { kind, a, b, .. }) => {
             let (pts, closed) = shape_points(*kind, *a, *b);
@@ -975,9 +1257,20 @@ fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Too
         }
         _ => {}
     }
-    if input.draw && tools.tool == Tool::Eraser {
-        if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| clip.contains(*p)) {
-            painter.circle_stroke(p, width(Tool::Eraser, tools.size), egui::Stroke::new(1.0, pal.dim));
+    let tool = tools.in_hand();
+    let pen = input.draw && input.pen.near && cv.over;
+    if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| input.draw && clip.contains(*p)) {
+        if tool == Tool::Eraser {
+            painter.circle_stroke(p, width(tool, tools.size), egui::Stroke::new(1.0, pal.dim));
+        }
+        // over the page the pen has its tool's own mark for a pointer: the eraser's ring, or a dot as broad as the line
+        if let (true, Some(kind)) = (pen, tool.kind().filter(|k| k.freehand())) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            if cv.live.is_none() {
+                painter.circle_filled(p, (width(tool, tools.size) * s / 2.0).max(1.5), colour.gamma_multiply(kind.alpha()));
+            }
+        } else if pen && tool == Tool::Eraser {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         }
     }
     if let (Some(r), true) = (tools.ruler, input.draw) {
@@ -1035,7 +1328,7 @@ fn picture_shape(ui: &egui::Ui, sheet: &Sheet, p: &Picture, r: Rect, pal: &Palet
 /// The pictures as controls: right-click for their place and Delete; with the Lasso tool, dragged to move them and by their
 /// corners to resize them.
 fn pictures(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, tools: &Tools, input: Input, out: &mut Outcome) {
-    let lasso = input.draw && tools.tool == Tool::Lasso;
+    let lasso = input.draw && tools.in_hand() == Tool::Lasso;
     if input.draw && !lasso {
         return;
     }
@@ -1228,5 +1521,218 @@ mod tests {
         let m = mesh_of(&f, 2.0, Color32::WHITE, 1.0);
         assert!(m.vertices.iter().any(|v| v.color == Color32::RED), "filled");
         assert!(m.vertices.iter().all(|v| v.pos.x <= 84.0 && v.pos.y <= 44.0), "at its scale");
+    }
+
+    /// Two thousand strokes of 600 points each: the Pen's (every other one shaped by it) and the Highlighter's.
+    fn very_much_ink() -> Sheet {
+        let mut sheet = Sheet::new("A", 15.5, vec![], 0, false);
+        sheet.ink.strokes = (0..4000)
+            .map(|k| {
+                let (x, y) = ((k % 40) as f32 * 18.0, (k / 40) as f32 * 6.0);
+                let pts: Vec<Pos2> = (0..600).map(|i| pos2(x + 40.0 * (i as f32 * 0.9).sin(), y + i as f32 * 0.25)).collect();
+                let nibs = if k % 4 == 0 { vec![Nib { wide: 1.0, dark: 1.0 }; 600] } else { vec![] };
+                let kind = if k % 2 == 0 { Kind::Pen } else { Kind::Highlighter };
+                Arc::new(Stroke::new(kind, Colour::Text, 2.0, pts, false, None).with_nibs(nibs))
+            })
+            .collect();
+        sheet
+    }
+
+    /// However much ink a page holds, what it hands over in a frame fits the graphics card's buffers, with the room that egui takes
+    /// when they grow, and none of its layers needs more than its share, before its pictures are done and after.
+    #[test]
+    fn no_page_is_too_much_for_the_graphics_card() {
+        // (egui asks for the buffers that every card has to offer: eframe does not start without)
+        let largest = eframe::wgpu::Limits::default().max_buffer_size;
+        assert_eq!(largest, eframe::wgpu::Limits::downlevel_webgl2_defaults().max_buffer_size);
+        assert!(2 * 2 * (MOST * std::mem::size_of::<Vertex>()) as u64 <= largest * 4 / 5);
+        assert!(2 * 2 * (MOST * 5 * std::mem::size_of::<u32>()) as u64 <= largest * 4 / 5);
+        let sheet = very_much_ink();
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let ink = Ink { sheet: &sheet, o: Pos2::ZERO, s: 1.0, ppp: 1.0, text: Color32::WHITE, clip, moving: None, sel: &[] };
+        let ctx = egui::Context::default();
+        for behind in [false, true] {
+            let mut layer = Layer::default();
+            for _ in 0..3 {
+                for (_, shape) in layer.draw(&ctx, &ink, behind) {
+                    let Shape::Mesh(m) = shape else { continue };
+                    assert!(m.vertices.len() <= MOST && m.indices.len() <= MOST * 5, "{} corners, {}", m.vertices.len(), m.indices.len());
+                }
+            }
+            assert!(layer.many && layer.most, "more than ever may be handed over is on the page");
+        }
+    }
+
+    /// While the pictures are not done, what is missing of them is there as triangles: each place is shown by the one or the other.
+    #[test]
+    fn what_is_not_done_yet_is_there_as_triangles() {
+        let mut sheet = Sheet::new("A", 15.5, vec![], 0, false);
+        let at = |i: usize| pos2(450.0 + 400.0 * (i as f32 * 0.7).sin(), 10.0 + i as f32 * 0.17);
+        let nibs = vec![Nib { wide: 8.0, dark: 0.5 }; 4000];
+        sheet.ink.strokes =
+            vec![Arc::new(Stroke::new(Kind::Pencil, Colour::Text, 3.0, (0..4000).map(at).collect(), false, None).with_nibs(nibs))];
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let ink = Ink { sheet: &sheet, o: Pos2::ZERO, s: 1.0, ppp: 1.0, text: Color32::WHITE, clip, moving: None, sel: &[] };
+        let (ctx, mut layer, mut frames) = (egui::Context::default(), Layer::default(), 0);
+        let mut last = f32::INFINITY;
+        loop {
+            frames += 1;
+            let shapes = layer.draw(&ctx, &ink, false);
+            let is_picture = |s: &Shape| matches!(s, Shape::Mesh(m) if m.texture_id != egui::TextureId::default());
+            let pictures: Vec<Rect> = shapes.iter().filter(|(_, s)| is_picture(s)).map(|(_, s)| s.visual_bounding_rect()).collect();
+            let triangles: Vec<Rect> = shapes.iter().filter(|(_, s)| !is_picture(s)).map(|(part, _)| *part).collect();
+            let area = |r: &Rect| r.intersect(clip).area();
+            let (shown, missing) = (pictures.iter().map(area).sum::<f32>(), triangles.iter().map(area).sum::<f32>());
+            assert_eq!(shown + missing, clip.area(), "frame {frames}: {pictures:?} {triangles:?}");
+            assert!(pictures.iter().all(|p| triangles.iter().all(|t| p.intersect(*t).area() <= 0.0)), "frame {frames}: some place twice");
+            assert!(missing <= last, "frame {frames}: less than before");
+            last = missing;
+            if triangles.is_empty() {
+                break;
+            }
+        }
+        assert!(frames > 1, "all of it in one frame");
+    }
+
+    /// A line with very many points is never made triangles, which would take a while: its pictures come one by one.
+    #[test]
+    fn a_very_long_line_is_not_made_triangles() {
+        let mut sheet = Sheet::new("A", 15.5, vec![], 0, false);
+        let pts: Vec<Pos2> = (0..70_000).map(|i| pos2(300.0 + 200.0 * (i as f32 * 0.01).sin(), i as f32 * 0.01)).collect();
+        let nibs = vec![Nib { wide: 1.0, dark: 1.0 }; pts.len()];
+        sheet.ink.strokes = vec![Arc::new(Stroke::new(Kind::Pen, Colour::Text, 1.0, pts, false, None).with_nibs(nibs))];
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let ink = Ink { sheet: &sheet, o: Pos2::ZERO, s: 1.0, ppp: 1.0, text: Color32::WHITE, clip, moving: None, sel: &[] };
+        let (ctx, mut layer) = (egui::Context::default(), Layer::default());
+        loop {
+            let shapes = layer.draw(&ctx, &ink, false);
+            assert!(layer.cache.is_empty());
+            let empty = |s: &Shape| matches!(s, Shape::Mesh(m) if m.is_empty());
+            if !shapes.iter().any(|(_, s)| empty(s)) {
+                return assert!(shapes.len() > 3, "{} pictures", shapes.len());
+            }
+        }
+    }
+
+    /// What is selected and moved is shown where it is moved to, and no longer where it was, as triangles and as pictures.
+    #[test]
+    fn a_pencils_line_is_moved_with_the_selection() {
+        let mut sheet = Sheet::new("A", 15.5, vec![], 0, false);
+        let line = |y: f32| {
+            let (pts, nibs) = (vec![pos2(20.0, y), pos2(80.0, y)], vec![Nib { wide: 2.0, dark: 0.5 }; 2]);
+            Arc::new(Stroke::new(Kind::Pencil, Colour::Text, 2.0, pts, false, None).with_nibs(nibs))
+        };
+        sheet.ink.strokes = vec![line(20.0), line(60.0)];
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let ink = Ink { sheet: &sheet, o: Pos2::ZERO, s: 1.0, ppp: 1.0, text: Color32::WHITE, clip, moving: None, sel: &[1] };
+        let (ctx, mut layer) = (egui::Context::default(), Layer::default());
+        let mut places = |ink: &Ink| {
+            let shapes: Vec<Shape> = layer.draw(&ctx, ink, false).into_iter().map(|(_, s)| s).collect();
+            let picture = |s: &Shape| matches!(s, Shape::Mesh(m) if m.texture_id != egui::TextureId::default());
+            assert!(shapes.iter().all(picture), "by pictures");
+            shapes.iter().map(Shape::visual_bounding_rect).collect::<Vec<_>>()
+        };
+        let tile = Rect::from_min_size(Pos2::ZERO, vec2(256.0, 256.0));
+        assert_eq!(places(&ink), [tile], "both lines in one picture");
+        let moved = Ink { moving: Some((pos2(20.0, 60.0), 1.0, vec2(30.4, 100.0))), ..ink };
+        assert_eq!(places(&moved), [tile, tile.translate(vec2(30.0, 100.0))], "the one moved, on whole pixels");
+        assert_eq!(places(&Ink { moving: None, ..moved }), [tile]);
+        // by a corner, four times as large: as wide meanwhile as it is afterwards
+        let larger = Ink { moving: Some((pos2(20.0, 60.0), 4.0, Vec2::ZERO)), ..moved };
+        let shapes = layer.draw(&ctx, &larger, false);
+        let of = |s: &Stroke| mesh_of(s, 1.0, Color32::WHITE, 1.0).calc_bounds();
+        let after = of(&sheet.ink.strokes[1].transformed(pos2(20.0, 60.0), 4.0, Vec2::ZERO));
+        assert_eq!(shapes.last().unwrap().1.visual_bounding_rect(), after);
+    }
+
+    /// A pencil's line that a pen shaped, across block `block` from `x`.
+    fn pencils(x: f32, block: Option<u32>) -> Arc<Stroke> {
+        let (pts, nibs) = (vec![pos2(x, 20.0), pos2(x + 60.0, 30.0)], vec![Nib { wide: 2.0, dark: 0.5 }; 2]);
+        Arc::new(Stroke::new(Kind::Pencil, Colour::Text, 2.0, pts, false, block).with_nibs(nibs))
+    }
+
+    /// Scrolled, zoomed, its blocks moved, the theme changed, ink rubbed out and brought back: the pictures are always those that a
+    /// page shown for the first time gets.
+    #[test]
+    fn the_pictures_follow_the_page() {
+        let (ctx, mut layer, mut known) = (egui::Context::default(), Layer::default(), HashMap::new());
+        let mut sheet = Sheet::new("A", 15.5, vec![1, 2], 0, false);
+        sheet.set_tops(&[0.0, 300.0]);
+        sheet.ink.strokes = vec![pencils(20.0, None), pencils(20.0, Some(1)), pencils(400.0, Some(1))];
+        let all = sheet.ink.strokes.clone();
+        let (mut o, mut s, mut ppp, mut text) = (Pos2::ZERO, 1.0, 1.0, Color32::WHITE);
+        for step in
+            ["shown", "a block moved", "the theme", "scrolled", "the last ink of a tile gone", "back again", "zoomed", "a screen's scale"]
+        {
+            match step {
+                "a block moved" => sheet.set_tops(&[0.0, 340.0]),
+                "the theme" => text = Color32::BLACK,
+                "scrolled" => o.y = -90.0,
+                "the last ink of a tile gone" => _ = sheet.ink.strokes.pop(),
+                "back again" => sheet.ink.strokes = all.clone(),
+                "zoomed" => s = 1.7,
+                "a screen's scale" => ppp = 1.5,
+                _ => {}
+            }
+            let ink =
+                Ink { sheet: &sheet, o, s, ppp, text, clip: Rect::from_min_size(Pos2::ZERO, vec2(700.0, 600.0)), moving: None, sel: &[] };
+            let mut seen = |layer: &mut Layer| {
+                let shapes = layer.draw(&ctx, &ink, false);
+                let mut delta = ctx.tex_manager().write().take_delta();
+                for (id, set) in std::mem::take(&mut delta.set) {
+                    known.extend(set.into_iter().map(|d| (id, d.image)));
+                }
+                delta.clear();
+                let of = |s: Shape| {
+                    if let Shape::Mesh(m) = s {
+                        (format!("{:?}", m.calc_bounds()), known[&m.texture_id].clone())
+                    } else {
+                        panic!()
+                    }
+                };
+                let mut all: Vec<_> = shapes.into_iter().map(|(_, s)| of(s)).collect();
+                all.sort_by(|a, b| a.0.cmp(&b.0));
+                all
+            };
+            let (is, want) = (seen(&mut layer), seen(&mut Layer::default()));
+            assert!(!is.is_empty() && is == want, "{step}: {} pictures, not {}", is.len(), want.len());
+        }
+    }
+
+    /// A picture has all of a stroke, a short arrow's head and a sharp turn's corner too.
+    #[test]
+    fn a_stroke_lies_within_its_bounds() {
+        let v = [(10.0, 10.0), (60.0, 60.0), (10.0, 62.0)].map(|(x, y)| pos2(x, y)).to_vec();
+        for (kind, width, pts) in [
+            (Kind::Arrow, 4.0, v[1..].to_vec()),
+            (Kind::Arrow, 4.0, vec![v[0], v[0] + vec2(3.0, 2.0)]),
+            (Kind::Arrow, 0.5, vec![v[0], v[0] + vec2(3.0, 0.0)]),
+            (Kind::Marker, 12.0, v),
+        ] {
+            let s = Stroke::new(kind, Colour::Text, width, pts, false, None);
+            for (scale, ppp) in [(0.5, 1.0), (1.0, 2.0), (3.0, 1.5)] {
+                let r = mesh_of(&s, scale, Color32::WHITE, ppp).calc_bounds();
+                let r = Rect::from_min_max((r.min.to_vec2() * ppp).to_pos2(), (r.max.to_vec2() * ppp).to_pos2());
+                let b = tiles::Item::new(&s, Vec2::ZERO, scale * ppp, ppp).bounds;
+                assert!(b.contains_rect(r), "{kind:?} {width} at {scale} x{ppp}: {r:?} is not in {b:?}");
+            }
+        }
+    }
+
+    /// Made much smaller by its corner while the other corner is far out of view.
+    #[test]
+    fn a_selection_is_made_small_far_from_its_corner() {
+        let mut sheet = Sheet::new("A", 15.5, vec![], 0, false);
+        let long = |n: usize| {
+            let pts = (0..n).map(|i| pos2(50.0 + (i % 200) as f32, i as f32 * 5000.0 / n as f32)).collect();
+            Arc::new(Stroke::new(Kind::Pencil, Colour::Text, 2.0, pts, false, None).with_nibs(vec![Nib { wide: 1.0, dark: 0.5 }; n]))
+        };
+        for n in [100, 70_000] {
+            sheet.ink.strokes = vec![long(n)];
+            let clip = Rect::from_min_size(Pos2::ZERO, vec2(700.0, 400.0));
+            let moving = Some((Pos2::ZERO, 0.1, Vec2::ZERO));
+            let ink = Ink { sheet: &sheet, o: pos2(0.0, -400.0), s: 1.0, ppp: 1.0, text: Color32::WHITE, clip, moving, sel: &[0] };
+            Layer::default().draw(&egui::Context::default(), &ink, false);
+        }
     }
 }

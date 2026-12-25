@@ -83,7 +83,8 @@ Lengths are in points of the page at 100 %, from the page's left edge and from t
 - `s`, strokes: `k` the kind (`pen`, `pencil`, `marker`, `highlighter`, `line`, `arrow`, `rect`, `ellipse`), `c` the colour
   (`text`: the page's text colour, light on a dark page and dark on a light one; else `rrggbbaa` in hex), `w` the width, `f` a
   fill colour (absent: none), `z` closed (absent: false), `a` the index of the block it belongs to (absent: the page itself,
-  from the page's top), `p` its points.
+  from the page's top), `p` its points, `v` and `d` what a pen's pressure and tilt made of the line (absent: it is even; see
+  Pressure).
 - `l`, labels: `a` as above, `x`, `y` where it begins, `t` its text, `c` its colour, `s` its size.
 - `i`, pictures: `f` its name in `pictures/`, `a`, `x`, `y` as above, `w`, `h` its size, `m` its place: `inline` (on its own
   between blocks), `left` or `right` (the text wrapped on its other side), `behind` or `front` (of the text).
@@ -94,6 +95,23 @@ A stroke's points are x and y in quarters of a point. The first point is from it
 difference from the one before. Each number is a zigzag varint (`(v << 1) ^ (v >> 63)`, then 7 bits a byte, low bits first,
 the top bit set on every byte but the last), x then y, all bytes together written as standard base64 without padding (`A–Z`,
 `a–z`, `0–9`, `+`, `/`). A hand-drawn point takes about three bytes.
+
+### Pressure
+
+A stroke drawn with a pen that knows how hard it is pressed keeps the line it made, not the pressure: `v`, the line's width at
+each point, in hundredths of the stroke's width `w` (100: as wide as `w`; from 1 to 1000), and for a pencil `d`, how dark it is
+there, in hundredths of the pencil's full darkness (from 1 to 100). Both are written as the points are: the first number, then
+each one's difference from the one before, as zigzag varints in base64, one number for each point. Between two points the width
+and the darkness change evenly.
+
+- Both are optional. A stroke of the mouse or a finger has neither, and a page without a pen's strokes is written byte for byte as
+  Saga 1.0.0 wrote it. `d` is there only when some of the line is lighter than full, and never without `v`.
+- Only `pen`, `pencil` and `marker` strokes that are not closed have them. On any other stroke they are read and passed over.
+- The format's version stays 1. Saga 1.0.0 passes over keys it does not know: it opens such a page and draws each line `w` wide
+  all along. When it writes the page again, after a change made in it, `v` and `d` are gone.
+- A line is drawn as one shape with round ends. Where a pencil's line crosses itself it is as dark as the darker of the two, not
+  as both together. The broader a pencil's line is against `w` (from 1.3 times on), the softer its edges; that comes from `v` and
+  is not kept.
 
 ## Ink follows its paragraph
 
@@ -115,8 +133,9 @@ removed, and drawing on that note is off until the container is put right or mov
 - any entry's name is absolute, contains `..`, `.`, a backslash, a colon or an empty part, or is not UTF-8;
 - an entry is encrypted, `mimetype` is missing, not first, compressed or different, or the manifest is missing, of another
   format, of a version above 1, or names a path rather than a file;
-- `page.json` cannot be read whole (a kind, colour or place it does not know, broken points, a block index past `tops`,
-  fingerprints that do not match `tops` in number, sizes out of range).
+- `page.json` cannot be read whole (a kind, colour or place it does not know, broken points, a `v` or `d` with another number of
+  values than the stroke has points or with a value out of its range, a `d` without a `v`, a block index past `tops`, fingerprints
+  that do not match `tops` in number, sizes out of range).
 
 Unknown entries with safe names are ignored, so a later version 1 writer may add entries. Picture names in `page.json` are plain
 names; a picture the page names but the zip lacks shows as a framed "Picture not found".
@@ -133,4 +152,5 @@ There is no backup copy beside it.
 
 - Pictures are copied into the container (at most 64 MB each), so a page with many large photos makes a large file, written
   again as the page changes.
-- The preview has no pictures and no text of the note, only the ink and labels.
+- The preview has no pictures and no text of the note, only the ink and labels. SVG has no line of a changing width, so a pen's
+  line is there in even pieces, each about as wide as the line is, and a pencil's line is equally dark all along.

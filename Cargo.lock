@@ -2931,6 +2931,8 @@ dependencies = [
  "pulldown-cmark",
  "serde",
  "serde_json",
+ "wayland-client",
+ "wayland-protocols",
  "yggdrasil-conf",
  "yggdrasil-tags",
  "yggdrasil-ui",
