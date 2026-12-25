@@ -28,8 +28,12 @@ egui_extras = { version = "0.38.0", features = ["file", "image", "svg"] }
 # picture's size when it is put on a page, and to write a pasted one as PNG onto the page (into its container)
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
-# the local time of the dates in the sidebar's lists (localtime_r, as agent-usage reads it)
+# the local time of the dates in the sidebar's lists (localtime_r, as agent-usage reads it), and the pen's poll(2)
 libc = "0.2"
+# the pen with its pressure and tilt (pen.rs): tablet-v2, which winit does not read, on winit's own connection (the versions
+# winit brings, so there is one of each); cursor-shape is among the staging protocols
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 # a page's container (`Name.mtzy`, mtzy.rs): a zip, deflate in pure Rust (zlib-rs), the same crate and features as the report
 zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # the notes' tags (the user.xdg.tags attribute, the fallback store, colours and names), shared with Minos

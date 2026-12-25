@@ -96,10 +96,9 @@ too). The mode is kept per tab.
 ![A note with a vegetable bed drawn on it: a highlighted date, rows of plants and labels with arrows](docs/screenshots/notes-draw.png)
 
 A Markdown or `.txt` tab shown formatted (or as both views) has a **Draw** switch under the menus (View > Draw, or
-**Ctrl+Shift+D**). On, the pen draws on the page; off, it points, scrolls and follows links as before. The pen reaches Notes as
-the mouse (its tip the left button), so the switch is what tells drawing from pointing; pressure, tilt and the pen's eraser end
-come later, when Notes reads the pen itself. The switch is kept with the sidebar's list. A `.txt` file's formatted view (Ctrl+E)
-is its text as plain paragraphs on a page, nothing in it read as Markdown; a `.txt` that has a drawing opens on its page.
+**Ctrl+Shift+D**). On, the pen draws on the page; off, it points, scrolls and follows links as before. The switch is kept with
+the sidebar's list. A `.txt` file's formatted view (Ctrl+E) is its text as plain paragraphs on a page, nothing in it read as
+Markdown; a `.txt` that has a drawing opens on its page.
 
 - **A note becomes a page.** Any Markdown or `.txt` file, in `~/Documents/Notes` or anywhere else, turns into a page at its
   first drawing: from then on its text is laid out at a fixed page width, in the font and text size it had then (kept with the
@@ -118,6 +117,13 @@ is its text as plain paragraphs on a page, nothing in it read as Markdown; a `.t
   read again.
 - **Typing stays in the text**: the source, or the left side of both views (where the page on the right follows as I type). The
   page takes ink and pictures only.
+- **The pen's pressure, tilt and other end.** Pressed harder, the Pen draws a thicker line. The Pencil gets darker and a little
+  broader, and leaned over far it draws broad and soft, with the side of its lead. The Marker answers a little. The Highlighter,
+  the shapes, a line along the ruler and a stroke straightened by holding still are as wide all along as they always were, and so
+  is everything drawn with the mouse or a finger. The pen's other end is the Eraser, whichever tool is chosen, and rubs out the
+  way the Eraser is set to; turned round again, the pen has its tool back. Over the page a dot shows where the pen is and how
+  broad its line is, and a ring shows what the eraser takes. The menus, the buttons, the ruler, labels and scroll bars work with
+  the pen as they do with the mouse, and a button on its side is the right click.
 - **Tools**: Pen, Pencil (thinner and lighter), Marker (broad), Highlighter (broad and see-through, under the text); the
   Eraser, taking whole strokes or only the part of a stroke it passes over; the Lasso, drawn round ink to select it, then dragged
   to move it or by its corners to resize it (Delete removes it, Esc lets it go); Line, Arrow, Rectangle and Ellipse, dragged
@@ -134,9 +140,13 @@ is its text as plain paragraphs on a page, nothing in it read as Markdown; a `.t
   another place and resized by its corners. Pictures linked in the Markdown text itself stay in its `Name.assets` folder, as
   before.
 - **A finger or the pen.** View > **Draw with finger** is off by default: a finger on the page scrolls and never draws, so only
-  the pen (or the mouse) leaves ink. On, a finger draws too. Either way, touches are ignored while the pen is down, so a hand
-  resting on the screen moves nothing (palm rejection). Both are told apart from what the windowing layer sends: a finger
-  arrives as a touch followed by the pointer events made from it, the pen as the pointer alone.
+  the pen (or the mouse) leaves ink. On, a finger draws too. Either way, touches are ignored while the pen is near the page, so a
+  hand resting on the screen moves nothing (palm rejection). If the hand came down first and has begun a line, that line
+  is taken back when the pen comes near.
+- **How the pen is read.** While a page with Draw on is in front, Notes asks the desktop for the pen itself (Wayland's tablet
+  protocol, version 2, which Yggdrasil, GNOME, KDE and the wlroots desktops have). The rest of the time the pen is the desktop's
+  own pointer, and it is over the title strip and the window's edges too, so a window can be moved and resized with it. Without
+  that protocol, and on X11, the pen draws as the mouse does, and touches are ignored while its tip is down.
 - **Saved as drawn.** The `.mtzy` is written with the tabs' own beat (about half a second after the pen stops; no Ctrl+S), when
   a tab closes and when the window closes, each time whole and safely: a temporary file in the same folder, flushed to the disk,
   renamed over the old one, and the folder flushed, so a crash leaves the old drawing or the new one. It keeps its permissions;
@@ -151,7 +161,15 @@ is its text as plain paragraphs on a page, nothing in it read as Markdown; a `.t
 **Light.** Nothing is drawn while nothing changes; the only wait is while the pen is held still at the end of a stroke (to
 straighten it). Each finished stroke is turned into triangles once, kept by the stroke, the scale and the text colour, and
 copied where its block is on each frame; only strokes in view are copied, so a long page redraws cheaply. The ink is drawn in
-the page's own scroll area, over the text, with the paper, the pictures behind the text and the highlighter under it.
+the page's own scroll area, over the text, with the paper, the pictures behind the text and the highlighter under it. The pen is
+read by a thread of its own that sleeps until the pen moves.
+
+A line that the pen drew with the Pencil is no darker where it crosses itself, however dense the shading is. Such a page keeps its
+ink as pictures of what is in view, drawn once and then only shown, and so does a page with very much ink of any kind. They are
+worked on for 16 milliseconds a frame, and the page can be used meanwhile: a page full of shading takes one to three seconds after
+it is opened or zoomed. Where it is not done yet its crossings look darker; of a page with millions of points, places are blank
+until then. The pictures cost memory: about 40 MB for a window that fills a 1920x1080 screen with ink everywhere, half of it in
+the graphics card. A page without either costs none of it.
 
 ## The sidebar
 
@@ -310,7 +328,9 @@ pins made before the move keep working.
   deleted paragraph stay where it was; blocks are found again in order; the eraser's reach, a cut into two pieces, the end cut
   off, a filled shape erased from inside; the lasso takes what is mostly inside; holding still straightens a wobbly line into a
   line, a drawn square into a rectangle and a ring into an ellipse; a concave shape is filled whole; the ink as an SVG
-  picture, the preview (colours, a label's text escaped, an arrow's head).
+  picture, the preview (colours, a label's text escaped, an arrow's head). A pen's stroke keeps its widths and darkness when it is
+  written and read, a page without one is the same to the byte as version 1.0.0 wrote it, and widths that do not fit their
+  points or lie out of range are refused; erased in part, moved, resized or copied, each piece is as wide as it was there.
 - `mtzy`: a container round-trips (`mimetype` first, stored and readable at byte 38; the manifest; the page; the picture's
   bytes; the preview); a new one takes its note's permissions, a written one keeps its own, and no temporary file is left;
   `x.md` and `x.txt` side by side each get their own (`x.mtzy`, `x.md.mtzy`) and each opens its note; a note renamed with its
@@ -318,10 +338,23 @@ pins made before the move keep working.
   zip, no or a compressed `mimetype`, a newer version, a name with `..` or an absolute one, a page that unpacks past its cap
   (a zip bomb), a broken page and too many entries are all refused, and the file is left byte for byte. The type's
   shared-mime-info file and the desktop file name it.
-- `touch`: a finger told from the pen; a palm put down, moved and lifted while the pen draws leaves only the pen's events; the
-  pen coming down on a resting finger drops that finger.
+- `nib`: what pressure and tilt make of each tool's line; a trembling hand's line is calm and its ends are as the pen left
+  them; a quick stroke is a curve; the line's shape pixel by pixel (as wide as it should be, no gap in a sharp turn, round ends,
+  a tap a round dot).
+- `tiles`: ink as pictures. A pencil is as dark where it crosses itself as elsewhere, and each pixel of sixteen random scribbles
+  as the graphics card would draw it; work stopped in the middle of a stroke again and again ends in the same picture; a
+  scribble of 400,000 broad lines holds no frame up; only what is in view is kept; while a line grows only its end is made again.
+- `pen`: the pen's moves are egui's pointer in their order and place at a zoom, with a press for each; two quick taps are two;
+  the side buttons are the right and the middle one; a pen that goes away holds nothing and hovers nowhere, and the mouse's
+  pointer coming back is not in its stroke; the other end is the eraser. With a made-up compositor: Draw switched on, off and on
+  again before it has answered, a tablet plugged in just as the pen is given back, and the window closed in between all leave
+  the window's connection whole, and the pen is heard afterwards.
+- `touch`: a finger told from the pen; a palm put down, moved and lifted while the pen draws or is near leaves only the pen's
+  events; the pen coming down on a resting finger, or near one, drops that finger, and not as a tap.
 - `canvas`: the ruler puts a stroke begun just outside it on its edge; corners scale what they hold; a stroke's and a filled
-  shape's triangles at their scale.
+  shape's triangles at their scale. No page, however much ink it holds, hands over more in a frame than fits half of the graphics
+  card's largest buffer; what is not a picture yet is there as triangles, each place by one of the two; a pencil's line is moved
+  and resized with the selection.
 - `session`: a note with a `.mtzy` opens with its page and its text exactly as the file has it, a `.txt` drawn on opens on its
   page, one whose `.mtzy` is damaged opens as its text with the reason and no page (the `.mtzy` untouched), the same from the
   tabs' cache; opening writes nothing; opening a `.mtzy` opens its note; ink drawn before another program added a paragraph
@@ -332,11 +365,16 @@ pins made before the move keep working.
   last stroke undone, the `.mtzy` is removed. A README outside the Notes folder gets its `README.mtzy` the same way and its file
   is untouched; a `.txt` shown formatted is its two paragraphs and gets `list.mtzy`; a note with a damaged `.mtzy` has no Draw
   switch, says why, and a stroke leaves the file as it was. With Draw with finger off a finger leaves no mark and the pen draws;
-  on, the finger draws; a palm put down while the pen draws does not pull its line. Every drawing control is named, and only
-  what applies shows (no paper before a page, Undo once there is something to undo, the eraser's two ways with the eraser);
-  Ctrl+Z and Ctrl+Shift+Z step the ink; with the switch off the pen leaves no mark. The lasso selects a stroke, Delete removes
-  it and Ctrl+Z brings it back. A picture put on a page goes into the `.mtzy` (no assets folder), the text below makes room for
-  it, and its place is kept; a label typed with the Text tool is kept.
+  on, the finger draws; a palm put down while the pen draws does not pull its line, and what it drew or erased just before the
+  pen came is taken back. A pen's line gets thicker as it is pressed harder; the mouse's, the Highlighter's, one along the ruler
+  and a straightened one are even; no stroke has a hook at its ends. The pen's other end erases whichever tool is chosen, the
+  toolbar shows the Eraser and the page does not move for it; a pen that goes in the middle of a stroke leaves it there; its
+  mark shows over the page only; the first stroke after the window was moved by its title strip is drawn. A page full of shading
+  is there in the first frame and by its pictures after a few more, and then nothing is drawn any more. Every drawing control is
+  named, and only what applies shows (no paper before a page, Undo once there is something to undo, the eraser's two ways with
+  the eraser); Ctrl+Z and Ctrl+Shift+Z step the ink; with the switch off the pen leaves no mark. The lasso selects a stroke,
+  Delete removes it and Ctrl+Z brings it back. A picture put on a page goes into the `.mtzy` (no assets folder), the text below
+  makes room for it, and its place is kept; a label typed with the Text tool is kept.
 - The window: every control has a name for screen readers, Tab and Shift+Tab reach every control, and keys that come faster than
   the frames (Ctrl+T and typing) act in the order they came.
 
@@ -346,6 +384,16 @@ the same window pixel for pixel but for the status bar's "Saved", which had time
 at the cursor it had (and replaced the selection it had). Closing the window, and killing the compositor (the session) a second after typing, brought the tabs back the same way.
 A copy offered as HTML and plain text with CR LF and a control character pasted as clean plain text; a copy offered only as HTML
 pasted nothing.
+
+`tests/pen.sh` draws in the real program with the virtual pen of that compositor, in a sandbox, and looks at the screen and at
+the `.mtzy`: pressure and tilt with each tool, the eraser end, a menu and the toolbar by pen, the window moved by the pen, a palm
+beside the pen, screen scales from 1 to 2 and a larger text size with the page zoomed, Draw switched off and on under a resting
+pen, and on and off faster than the compositor answers, the pen unplugged in the middle of a stroke, and the window closed or
+the compositor killed while the pen draws. It is run by hand from an Yggdrasil checkout:
+
+```
+../Saga/tests/pen.sh --out /tmp/pen
+```
 
 ## Known limitations
 
@@ -358,8 +406,12 @@ pasted nothing.
   block (a huge code block or table) the two can drift a little until the next block.
 - When another start hands a file over, Yggdrasil's compositor brings the window to the front; another desktop is asked to, and may
   only mark it instead.
-- Drawing: no pen pressure or tilt yet, and the pen's eraser end is the pen; until Notes reads the pen itself, the Draw switch
-  says whether the pen draws or points. Strokes are smoothed lightly, not fitted to curves.
+- Drawing: pressure, tilt and the pen's other end need Wayland's tablet protocol; on X11 the pen is the mouse. How strongly a
+  tool answers the pressure cannot be set yet. Strokes are smoothed lightly.
+- Notes 1.0.0 opens a page drawn with pressure and shows its lines as wide all along; if the page is changed there, the pressure is
+  gone from the file.
+- The window moves by the pen on its title strip only after the pen has been over the strip for a moment: put down there at once
+  from the page, its first press does nothing. A stroke still being drawn when the window closes is not kept.
 - A page scales its text with its fixed width, but a few spacings on the page (code blocks' and quotes' margins) are fixed
   points, so at a zoom far from 100 % ink drawn inside a code block or a quote can sit a little off its line (ink follows each
   block's top exactly).

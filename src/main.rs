@@ -8,8 +8,9 @@
 //! right-click > Open to the side, Ctrl+\) splits the window into two tab groups with a divider between them (session.rs).
 //! With the Draw switch on (Ctrl+Shift+D), the pen draws on the page of a Markdown or `.txt` tab (canvas.rs); the note becomes
 //! a page at its first drawing (ink.rs), kept beside its file in `Name.mtzy` (mtzy.rs), which is written as it is drawn; the
-//! text file itself is never changed by drawing. A finger scrolls and never draws unless View > Draw with finger is on, and
-//! touches are ignored while the pen is down (touch.rs).
+//! text file itself is never changed by drawing. A pen is read with its pressure and tilt (pen.rs), which shape its lines
+//! (nib.rs), and its other end erases. A finger scrolls and never draws unless View > Draw with finger is on, and touches are
+//! ignored while the pen is near (touch.rs).
 //!
 //! Light: nothing runs while nothing changes. The window is drawn on input only; the cache is written by a thread of its own
 //! half a second after the last change (and at least every two seconds while changes keep coming); besides that only the Undo
@@ -26,9 +27,12 @@ mod instance;
 mod library;
 mod md;
 mod mtzy;
+mod nib;
 mod page;
+mod pen;
 mod session;
 mod sidebar;
+mod tiles;
 mod touch;
 
 use cache::Store;
@@ -55,6 +59,8 @@ const WRITE_AFTER: Duration = Duration::from_millis(500);
 const WRITE_AT_LEAST: Duration = Duration::from_secs(2);
 /// How long a message (Saved, a file that could not be opened) stays in the status bar.
 const NOTE_FOR: Duration = Duration::from_secs(4);
+/// The window is resized by its edge, this wide (yggdrasil-ui's chrome).
+const FRAME_EDGE: f32 = 6.0;
 /// A picture larger than this is not put on a page (it would be copied into the page's container).
 const MAX_PICTURE: u64 = 64 << 20;
 /// A tab's title in the strip, at most this long.
@@ -292,10 +298,15 @@ struct App {
     anchor_until: Option<Instant>,
     /// The tabs links were followed from, the last one last (Alt+Left goes back to it).
     back: Vec<u64>,
-    /// The drawing tools chosen, each shown tab's drawing as it goes, and the pen told from a finger.
+    /// The drawing tools chosen, each shown tab's drawing as it goes, the pen, and a finger told from it.
     tools: canvas::Tools,
     canvases: HashMap<u64, canvas::Canvas>,
+    pen: pen::Pen,
     touches: touch::Touches,
+    /// The pen went to the window's frame (`take_pen`).
+    on_frame: bool,
+    /// How tall the drawing tools were with the chosen tool's options.
+    bar_height: f32,
     /// The system's font now (a new page is made in it), read again when the font settings change.
     font: Option<(u64, String)>,
 }
@@ -340,7 +351,10 @@ impl App {
             back: Vec::new(),
             tools: canvas::Tools::default(),
             canvases: HashMap::new(),
+            pen: pen::Pen::default(),
             touches: touch::Touches::default(),
+            on_frame: false,
+            bar_height: 0.0,
             font: None,
         }
     }
@@ -763,7 +777,7 @@ impl App {
 
         let pal = theme::palette_for(self.dark, self.accent);
         let mut acts = vec![];
-        self.tab_strip(ui, &pal, &mut acts);
+        let strip = self.tab_strip(ui, &pal, &mut acts);
         self.menu_bar(ui, &pal, &mut acts);
         self.draw_bar(ui, &pal, &mut acts);
         self.status_bar(ui, &pal);
@@ -810,14 +824,28 @@ impl App {
         }
         chrome::outline(&ctx, &pal);
         self.window_title(&ctx);
+        self.take_pen(&ctx, strip);
         self.schedule(&ctx, now);
     }
 
+    /// The pen is read by Notes (pen.rs) while a page with the Draw switch on shows, and is the desktop's pointer otherwise.
+    /// So it is over the window's title strip and edges: only the pointer moves and resizes a window.
+    fn take_pen(&mut self, ctx: &egui::Context, strip: egui::Rect) {
+        let page = self.lib.data.draw && self.s.shown().into_iter().any(|i| self.can_draw(i));
+        // (no pointer at all: as it was, the desktop's comes a moment after Notes let go)
+        if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
+            let frame = strip.contains(p) || !ctx.content_rect().shrink(FRAME_EDGE).contains(p);
+            self.on_frame = frame && (self.on_frame || self.pen.in_hand().near);
+        }
+        self.pen.take(page && !self.on_frame, ctx);
+        self.pen.look(ctx.output(|o| o.cursor_icon));
+    }
+
     /// The top strip: the tabs (when the window is split, each group has its own bar over its side, and the strip names the
-    /// tab in front), the window's drag area and its buttons.
-    fn tab_strip(&self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
+    /// tab in front), the window's drag area and its buttons. Its place.
+    fn tab_strip(&self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) -> egui::Rect {
         let strip = Frame::new().fill(pal.strip).inner_margin(Margin { left: 8, right: 8, top: 5, bottom: 0 });
-        egui::Panel::top("tabs").frame(strip).show(ui, |ui| {
+        let shown = egui::Panel::top("tabs").frame(strip).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let room = (ui.available_width() - chrome::controls_width() - 40.0).max(80.0);
                 if self.s.split.is_some() {
@@ -831,6 +859,7 @@ impl App {
                 chrome::window_controls(ui, pal);
             });
         });
+        shown.response.rect
     }
 
     /// A row of tabs and the New tab button: every tab, or those of one group (`Some(true)`: the right one).
@@ -1427,6 +1456,8 @@ impl App {
             finger: self.touches.finger,
             finger_draws: self.lib.data.finger,
             gesture: self.touches.gesture,
+            palm: self.touches.palm,
+            pen: self.pen.in_hand(),
         };
         let t = &mut self.s.tabs[i];
         let (id, front, generation) = (t.id, i == self.s.active, t.generation);
@@ -1690,8 +1721,9 @@ impl App {
     }
 
     /// The drawing tools, under the menus of a Markdown or `.txt` tab shown formatted: the Draw switch, and while it is on the
-    /// tools, widths, colours, the ruler, Undo and Redo, the paper (on a page) and pictures. Only what applies shows. A note
-    /// whose container could not be read shows why instead.
+    /// tools, widths, colours, the ruler, Undo and Redo, the paper (on a page) and pictures. Only what applies shows. While the
+    /// pen is turned round the Eraser is the tool shown, and the bar keeps its height, so that the page does not move under
+    /// the pen. A note whose container could not be read shows why instead.
     fn draw_bar(&mut self, ui: &mut egui::Ui, pal: &Palette, acts: &mut Vec<Act>) {
         let i = self.s.active;
         let t = &self.s.tabs[i];
@@ -1710,7 +1742,10 @@ impl App {
         let paper = page.map(|s| s.paper);
         let middle = self.canvases.get(&id).and_then(|c| c.view_center());
         let tools = &mut self.tools;
-        egui::Panel::top("draw-tools").frame(Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(8, 3))).show(ui, |ui| {
+        let in_hand = tools.in_hand();
+        let height = if tools.flipped { self.bar_height } else { 0.0 };
+        let shown = egui::Panel::top("draw-tools").frame(Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(8, 3))).show(ui, |ui| {
+            ui.set_min_height(height);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let r = ui.add(Button::selectable(draw, "Draw"));
@@ -1722,11 +1757,11 @@ impl App {
                 }
                 ui.separator();
                 for (tool, name, tip) in canvas::Tool::ALL {
-                    if ui.add(Button::selectable(tools.tool == tool, name)).on_hover_text(tip).clicked() {
+                    if ui.add(Button::selectable(in_hand == tool, name)).on_hover_text(tip).clicked() {
                         tools.tool = tool;
                     }
                 }
-                if tools.tool == canvas::Tool::Eraser {
+                if in_hand == canvas::Tool::Eraser {
                     ui.separator();
                     for (whole, name) in [(true, "Whole strokes"), (false, "Part of a stroke")] {
                         if ui.add(Button::selectable(tools.whole == whole, name)).clicked() {
@@ -1734,7 +1769,7 @@ impl App {
                         }
                     }
                 }
-                if tools.tool.sized() {
+                if in_hand.sized() {
                     ui.separator();
                     for (k, name) in canvas::SIZES.iter().enumerate() {
                         if ui.add(Button::selectable(tools.size == k, *name)).on_hover_text("Width").clicked() {
@@ -1742,7 +1777,7 @@ impl App {
                         }
                     }
                 }
-                if tools.tool.coloured() {
+                if in_hand.coloured() {
                     ui.separator();
                     for (c, name) in canvas::PALETTE {
                         let (rect, r) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
@@ -1791,7 +1826,11 @@ impl App {
                     acts.push(Act::InsertPicture);
                 }
             });
+            ui.min_rect().height()
         });
+        if !self.tools.flipped {
+            self.bar_height = shown.inner;
+        }
     }
 
     fn window_title(&mut self, ctx: &egui::Context) {
@@ -1840,7 +1879,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if !self.held.is_empty() {
+        if !self.held.is_empty() || self.pen.waits() {
             ctx.request_repaint();
         }
         theme::apply_accessibility(&ctx);
@@ -1853,9 +1892,14 @@ impl eframe::App for App {
         self.draw(ui);
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.split_input(&mut raw.events);
-        self.touches.filter(&mut raw.events);
+        self.touches.filter(&mut raw.events, self.pen.is_near());
+        let (modifiers, held) = ctx.input(|i| (i.modifiers, i.pointer.primary_down()));
+        if self.pen.give(ctx.zoom_factor(), modifiers, held, &mut raw.events) {
+            self.touches.pressed();
+        }
+        self.tools.flipped = self.pen.in_hand().eraser;
     }
 
     /// Closing the window never asks: the tabs are written as they are (a closed tab's Undo ends with the window).
@@ -1867,6 +1911,7 @@ impl eframe::App for App {
             self.saver.send(self.s.take_job());
         }
         self.saver.finish();
+        self.pen.end();
     }
 }
 
@@ -2103,6 +2148,7 @@ fn main() -> ExitCode {
             yggdrasil_ui::fonts::set_extra(&cc.egui_ctx, page::doc_fonts);
             let mut app = App::new(&cc.egui_ctx, store, s, lib, first);
             app.side.open = side_open;
+            app.pen = pen::Pen::of(cc);
             for f in &files {
                 app.open(f);
             }
@@ -2869,10 +2915,30 @@ mod tests {
         }
     }
 
-    /// A frame with the input as the window gets it (touches told from the pen first).
-    fn input_frame(ctx: &egui::Context, app: &mut App, mut events: Vec<egui::Event>) -> egui::FullOutput {
-        app.touches.filter(&mut events);
-        frame(ctx, app, events)
+    /// A frame with the input as the window gets it (the pen's added, touches told from it).
+    fn input_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
+        let mut raw = egui::RawInput { events, ..Default::default() };
+        eframe::App::raw_input_hook(app, ctx, &mut raw);
+        frame(ctx, app, raw.events)
+    }
+
+    /// The pen near the glass at `at`, its tip down when it is pressed at all.
+    fn near(at: egui::Pos2, hard: f32) -> pen::Heard {
+        let press = pen::Press { hard: Some(hard), tilt: egui::Vec2::ZERO };
+        pen::Heard { tool: 1, near: true, at, press, down: [hard > 0.0, false, false], ..Default::default() }
+    }
+
+    /// The pen, read as one, does what `heard` says, a frame for each; then a frame more.
+    fn with_pen(ctx: &egui::Context, app: &mut App, heard: &[pen::Heard]) -> egui::FullOutput {
+        for h in heard {
+            app.pen.hear(*h);
+            input_frame(ctx, app, vec![]);
+        }
+        input_frame(ctx, app, vec![])
+    }
+
+    fn strokes(app: &App) -> &[Arc<ink::Stroke>] {
+        app.s.tabs[0].sheet.as_ref().map_or(&[], |s| &s.ink.strokes)
     }
 
     /// A stroke with the pen (the mouse) through `pts`, a frame per point.
@@ -3021,6 +3087,265 @@ mod tests {
         assert_eq!(sheet.ink.strokes.len(), 3);
         let last = &sheet.ink.strokes[2];
         assert!(last.bbox().height() < 5.0, "the palm did not pull the line: {:?}", last.bbox());
+    }
+
+    /// Pressed harder on the way the pen's line gets thicker; the mouse's, the Highlighter's, one along the ruler and a
+    /// straightened one are even.
+    #[test]
+    fn a_line_is_as_thick_as_the_pen_is_pressed() {
+        let d = Scratch::new("ink-pressure");
+        let ctx = egui::Context::default();
+        let mut app = drawing(&d, &ctx, &d.0.join("Notes/p.md"), "# P\n\nText.\n");
+        let a = on_page(&app, 10.0, 60.0);
+        let line = |y: f32| -> Vec<pen::Heard> {
+            let on = (0..=20).map(|i| near(a + vec2(i as f32 * 10.0, y), 0.05 + i as f32 * 0.045));
+            std::iter::once(near(a + vec2(0.0, y), 0.0)).chain(on).chain([near(a + vec2(200.0, y), 0.0)]).collect()
+        };
+        with_pen(&ctx, &mut app, &line(0.0));
+        let half: Vec<f32> = strokes(&app)[0].dots(1.0).iter().map(|d| d.half).collect();
+        assert!(half.len() > 2 && half[half.len() - 1] > 2.5 * half[0], "{half:?}");
+        assert!(half.windows(2).all(|w| w[0] < w[1]), "thicker all the way: {half:?}");
+        assert!((strokes(&app)[0].bbox().width() - 200.0).abs() < 1.0);
+        app.tools.tool = canvas::Tool::Pencil;
+        with_pen(&ctx, &mut app, &line(20.0));
+        let dots = strokes(&app)[1].dots(1.0);
+        assert!(dots[dots.len() - 1].dark > 2.0 * dots[0].dark, "the pencil darker");
+
+        app.tools.tool = canvas::Tool::Highlighter;
+        with_pen(&ctx, &mut app, &line(40.0));
+        app.tools.tool = canvas::Tool::Pen;
+        with_pen(&ctx, &mut app, &[pen::Heard { near: false, ..near(a, 0.0) }]);
+        pen_stroke(&ctx, &mut app, &[a + vec2(0.0, 80.0), a + vec2(50.0, 85.0), a + vec2(90.0, 80.0)]);
+        // along the ruler's lower edge
+        let middle = app.canvases[&app.s.tabs[0].id].page_point(a + vec2(100.0, 100.0)).unwrap();
+        app.tools.ruler = Some(canvas::Ruler { center: middle, angle: 0.0 });
+        with_pen(&ctx, &mut app, &line(144.0));
+        app.tools.ruler = None;
+        // held still at its end: straightened, and even from then on
+        let mut held = line(200.0);
+        held.pop();
+        with_pen(&ctx, &mut app, &held);
+        for _ in 0..40 {
+            input_frame(&ctx, &mut app, vec![]);
+        }
+        with_pen(&ctx, &mut app, &[near(a + vec2(210.0, 200.0), 0.9), near(a + vec2(210.0, 200.0), 0.0)]);
+        let all = strokes(&app);
+        assert_eq!(all.len(), 6);
+        for (what, s) in ["the highlighter's", "the mouse's", "along the ruler", "straightened"].iter().zip(&all[2..]) {
+            assert!(s.dots(1.0).is_empty(), "{what} is even");
+        }
+        assert_eq!(all[5].pts.len(), 2);
+        // written and read again it is the same line
+        app.keep_notes(false, None);
+        app.keep_pages(None);
+        let kept = mtzy::read(&d.0.join("Notes/p.mtzy"), &d.0.join("Notes/p.md")).unwrap();
+        assert_eq!(kept.ink.strokes, strokes(&app));
+    }
+
+    #[test]
+    fn a_dot_is_as_thick_as_the_pen_was_pressed_at_its_hardest() {
+        let d = Scratch::new("ink-dot");
+        let ctx = egui::Context::default();
+        let mut app = drawing(&d, &ctx, &d.0.join("Notes/d.md"), "# D\n\nText.\n");
+        let a = on_page(&app, 10.0, 60.0);
+        with_pen(&ctx, &mut app, &[0.0, 0.1, 0.9, 0.3, 0.0].map(|hard| near(a, hard)));
+        let hardest = nib::Nib::of(ink::Kind::Pen, 0.9, egui::Vec2::ZERO).unwrap().wide;
+        for dot in strokes(&app)[0].dots(1.0) {
+            assert!((dot.half * 2.0 / strokes(&app)[0].width - hardest).abs() < 0.01, "{dot:?}");
+        }
+    }
+
+    /// A page full of shading is there in the first frame, a little darker where its lines cross; the frames after it make the pictures
+    /// it is shown by from then on, and then nothing is drawn any more.
+    #[test]
+    fn a_page_full_of_shading_is_there_at_once() {
+        let d = Scratch::new("ink-shading");
+        let ctx = egui::Context::default();
+        let mut app = drawing(&d, &ctx, &d.0.join("Notes/p.md"), "# P\n\nText.\n");
+        let a = on_page(&app, 10.0, 60.0);
+        with_pen(&ctx, &mut app, &[near(a, 0.5), near(a + vec2(5.0, 0.0), 0.5), near(a, 0.0)]);
+        let shade = |k: usize| {
+            let at = |i: usize| egui::pos2(50.0 + (k % 20) as f32 * 30.0 + 30.0 * (i as f32 * 0.7).sin(), 60.0 + k as f32 + i as f32);
+            let nibs = vec![nib::Nib::of(ink::Kind::Pencil, 0.5, vec2(60.0, 0.0)).unwrap(); 120];
+            Arc::new(ink::Stroke::new(ink::Kind::Pencil, ink::Colour::Text, 2.0, (0..120).map(at).collect(), false, None).with_nibs(nibs))
+        };
+        app.s.tabs[0].sheet.as_mut().unwrap().ink.strokes.extend((0..200).map(shade));
+        let goes_on = |out: &egui::FullOutput| out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
+        // (the ink's triangles by the corners there are; its pictures are of no more than a few)
+        let corners = |out: &egui::FullOutput| -> usize {
+            let of = |s: &egui::Shape| if let egui::Shape::Mesh(m) = s { m.vertices.len() } else { 0 };
+            out.shapes.iter().map(|s| of(&s.shape)).sum()
+        };
+        let first = input_frame(&ctx, &mut app, vec![]);
+        assert!(corners(&first) > 200 * 120 * 4 / 2, "all of it is there: {}", corners(&first));
+        assert!(goes_on(&first), "it goes on without being asked");
+        let (mut last, mut frames) = (first, 1);
+        while goes_on(&last) {
+            last = input_frame(&ctx, &mut app, vec![]);
+            frames += 1;
+            assert!(frames < 1000, "it never ends");
+        }
+        assert!(corners(&last) < 1000, "by pictures: {}", corners(&last));
+    }
+
+    /// A hand coming down and lifting: what the pen did in the air, in the same frame as its tip touched or left, is not drawn.
+    #[test]
+    fn a_stroke_has_no_hook_at_its_ends() {
+        let d = Scratch::new("ink-hook");
+        let ctx = egui::Context::default();
+        let mut app = drawing(&d, &ctx, &d.0.join("Notes/h.md"), "# H\n\nText.\n");
+        let a = on_page(&app, 100.0, 60.0);
+        for h in [near(a - vec2(0.0, 30.0), 0.0), near(a, 0.5), near(a + vec2(40.0, 0.0), 0.5)] {
+            app.pen.hear(h);
+        }
+        input_frame(&ctx, &mut app, vec![]);
+        for h in [near(a + vec2(80.0, 0.0), 0.5), near(a + vec2(81.0, 0.0), 0.0), near(a + vec2(80.0, 40.0), 0.0)] {
+            app.pen.hear(h);
+        }
+        input_frame(&ctx, &mut app, vec![]);
+        input_frame(&ctx, &mut app, vec![]);
+        let b = strokes(&app)[0].bbox();
+        assert!(b.height() < 0.5 && (b.width() - 81.0).abs() < 0.5, "{b:?}");
+        // the mouse's likewise
+        let m = a + vec2(0.0, 60.0);
+        let mut down = vec![egui::Event::PointerMoved(m - vec2(0.0, 30.0))];
+        down.extend(touch::tests::pen(true, m));
+        input_frame(&ctx, &mut app, down);
+        input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(m + vec2(50.0, 0.0))]);
+        let mut up = touch::tests::pen(false, m + vec2(50.0, 0.0));
+        up.push(egui::Event::PointerMoved(m + vec2(50.0, 30.0)));
+        input_frame(&ctx, &mut app, up);
+        assert!(strokes(&app)[1].bbox().height() < 0.5, "{:?}", strokes(&app)[1].bbox());
+    }
+
+    /// Turned round, the pen erases with the Eraser's own settings and the toolbar shows the Eraser; turned back, the chosen
+    /// tool draws. The page does not move meanwhile, however much shorter the bar would be.
+    #[test]
+    fn the_pens_other_end_erases_whichever_tool_is_chosen() {
+        let d = Scratch::new("ink-other-end");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = drawing(&d, &ctx, &d.0.join("Notes/e.md"), "# E\n\nText.\n");
+        let a = on_page(&app, 10.0, 60.0);
+        let across = |app: &mut App| {
+            with_pen(&ctx, app, &[near(a, 0.5), near(a + vec2(100.0, 0.0), 0.5), near(a + vec2(200.0, 0.0), 0.0)]);
+        };
+        across(&mut app);
+        let away = pen::Heard { near: false, ..near(a, 0.0) };
+        let end = |at, hard| pen::Heard { tool: 2, eraser: true, ..near(at, hard) };
+        let on = |out: &egui::FullOutput| -> Vec<String> {
+            let update = out.platform_output.accesskit_update.as_ref().unwrap();
+            let on = update.nodes.iter().filter(|(_, n)| n.toggled() == Some(egui::accesskit::Toggled::True));
+            on.filter_map(|(_, n)| n.label().map(str::to_string)).collect()
+        };
+        // a window so narrow that the pen's tools take more rows than the Eraser's
+        let top = on_page(&app, 0.0, 0.0);
+        let out = with_pen(&ctx, &mut app, &[away, end(a + vec2(50.0, -30.0), 0.0)]);
+        assert!(on(&out).contains(&"Eraser".into()) && !on(&out).contains(&"Pen".into()), "{:?}", on(&out));
+        assert!(names(&out).contains("Whole strokes") && !names(&out).contains("Colour: Red"));
+        assert_eq!(on_page(&app, 0.0, 0.0), top, "the page stays where it was");
+        assert_eq!(app.tools.tool, canvas::Tool::Pen, "still the one chosen");
+        // part of it, as the Eraser is set
+        app.tools.whole = false;
+        with_pen(&ctx, &mut app, &[end(a + vec2(100.0, -30.0), 0.4), end(a + vec2(100.0, 30.0), 0.4), end(a + vec2(100.0, 30.0), 0.0)]);
+        assert_eq!(strokes(&app).len(), 2, "cut in two");
+        assert!(strokes(&app).iter().all(|s| !s.dots(1.0).is_empty()));
+        app.tools.whole = true;
+        with_pen(&ctx, &mut app, &[end(a + vec2(20.0, -30.0), 0.4), end(a + vec2(20.0, 30.0), 0.4), end(a + vec2(20.0, 30.0), 0.0)]);
+        assert_eq!(strokes(&app).len(), 1, "the whole of the first piece");
+        let out = with_pen(&ctx, &mut app, &[pen::Heard { tool: 2, ..away }, near(a, 0.0)]);
+        assert!(on(&out).contains(&"Pen".into()) && !on(&out).contains(&"Eraser".into()), "{:?}", on(&out));
+        across(&mut app);
+        assert_eq!(strokes(&app).len(), 2, "turned round again it draws");
+    }
+
+    /// The palm lies on the page before the pen comes, and fingers are set to draw: what it drew or rubbed out is taken back,
+    /// and while the pen is near, its tip up, no other finger leaves a mark.
+    #[test]
+    fn a_palm_leaves_no_mark_while_the_pen_is_near() {
+        let d = Scratch::new("ink-palm");
+        let ctx = egui::Context::default();
+        let mut app = drawing(&d, &ctx, &d.0.join("Notes/f.md"), "# F\n\nText.\n");
+        app.lib.data.finger = true;
+        let a = on_page(&app, 10.0, 60.0);
+        let palm = a + vec2(300.0, 200.0);
+        let away = pen::Heard { near: false, ..near(a, 0.0) };
+        with_pen(&ctx, &mut app, &[near(a, 0.5), near(a + vec2(100.0, 0.0), 0.5), near(a + vec2(100.0, 0.0), 0.0), away]);
+        let before = strokes(&app).to_vec();
+        for tool in [canvas::Tool::Pen, canvas::Tool::Eraser] {
+            app.tools.tool = tool;
+            input_frame(&ctx, &mut app, touch::tests::touch(5, egui::TouchPhase::Start, palm));
+            input_frame(&ctx, &mut app, touch::tests::touch(5, egui::TouchPhase::Move, a + vec2(50.0, 0.0)));
+            with_pen(&ctx, &mut app, &[near(a + vec2(0.0, 40.0), 0.0)]);
+            assert_eq!(strokes(&app), before, "{tool:?}: taken back");
+            input_frame(&ctx, &mut app, touch::tests::touch(5, egui::TouchPhase::Move, palm));
+            input_frame(&ctx, &mut app, touch::tests::touch(5, egui::TouchPhase::End, palm));
+            finger_stroke(&ctx, &mut app, 6, &[a, a + vec2(50.0, 0.0), a + vec2(90.0, 5.0)]);
+            assert_eq!(strokes(&app), before, "{tool:?}: a finger beside the pen in the air");
+            with_pen(&ctx, &mut app, &[away]);
+        }
+        app.tools.tool = canvas::Tool::Pen;
+        finger_stroke(&ctx, &mut app, 7, &[a, a + vec2(50.0, 0.0), a + vec2(90.0, 5.0)]);
+        assert_eq!(strokes(&app).len(), 2, "the pen gone, the finger draws again");
+        assert!(strokes(&app)[1].dots(1.0).is_empty(), "with an even width");
+    }
+
+    /// Unplugged in the middle of a stroke: what was drawn is kept, and nothing is held afterwards.
+    #[test]
+    fn a_pen_that_goes_in_the_middle_of_a_stroke_leaves_it_there() {
+        let d = Scratch::new("ink-gone");
+        let ctx = egui::Context::default();
+        let mut app = drawing(&d, &ctx, &d.0.join("Notes/g.md"), "# G\n\nText.\n");
+        let a = on_page(&app, 10.0, 60.0);
+        let last = near(a + vec2(120.0, 0.0), 0.6);
+        with_pen(&ctx, &mut app, &[near(a, 0.5), last, pen::Heard { near: false, down: [false; 3], ..last }]);
+        assert_eq!(strokes(&app).len(), 1);
+        assert!(ctx.input(|i| !i.pointer.any_down() && i.pointer.hover_pos().is_none()));
+        input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(a + vec2(50.0, 50.0))]);
+        input_frame(&ctx, &mut app, vec![]);
+        assert_eq!(strokes(&app).len(), 1, "the mouse passing over draws nothing");
+    }
+
+    /// The desktop moves the window and keeps the release of what was pressed on the title strip to itself: that is not
+    /// held any more when the pen comes to the page.
+    #[test]
+    fn the_first_stroke_after_the_window_was_moved_is_drawn() {
+        let d = Scratch::new("ink-moved");
+        let ctx = egui::Context::default();
+        let mut app = drawing(&d, &ctx, &d.0.join("Notes/w.md"), "# W\n\nText.\n");
+        let (a, strip) = (on_page(&app, 10.0, 60.0), egui::pos2(600.0, 8.0));
+        input_frame(&ctx, &mut app, touch::tests::pen(true, strip));
+        let out = input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(strip + vec2(30.0, 0.0))]);
+        assert!(out.viewport_output.values().any(|v| v.commands.contains(&ViewportCommand::StartDrag)), "it is moved");
+        // (a quick move: gone and back in one frame)
+        input_frame(&ctx, &mut app, vec![egui::Event::PointerGone, egui::Event::PointerMoved(strip)]);
+        with_pen(&ctx, &mut app, &[near(a, 0.0)]);
+        // (the tip down and on its way in one frame)
+        app.pen.hear(near(a, 0.5));
+        with_pen(&ctx, &mut app, &[near(a + vec2(50.0, 0.0), 0.5), near(a + vec2(50.0, 0.0), 0.0)]);
+        assert_eq!(strokes(&app).len(), 1);
+    }
+
+    /// Where the pen hovers over the page its own mark is drawn and no pointer; over the toolbar it is a pointer.
+    #[test]
+    fn the_pen_has_its_tools_mark_over_the_page() {
+        let d = Scratch::new("ink-mark");
+        let ctx = egui::Context::default();
+        let mut app = drawing(&d, &ctx, &d.0.join("Notes/m.md"), "# M\n\nText.\n");
+        let a = on_page(&app, 10.0, 60.0);
+        for (tool, hidden) in [(canvas::Tool::Pen, true), (canvas::Tool::Eraser, true), (canvas::Tool::Lasso, false)] {
+            app.tools.tool = tool;
+            let out = with_pen(&ctx, &mut app, &[near(a, 0.0)]);
+            assert_eq!(out.platform_output.cursor_icon == egui::CursorIcon::None, hidden, "{tool:?}");
+        }
+        app.tools.tool = canvas::Tool::Pen;
+        let out = with_pen(&ctx, &mut app, &[near(egui::pos2(a.x, 5.0), 0.0)]);
+        assert_ne!(out.platform_output.cursor_icon, egui::CursorIcon::None);
+        let out = input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(a)]);
+        assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::None, "the pen is still near");
+        with_pen(&ctx, &mut app, &[pen::Heard { near: false, ..near(a, 0.0) }]);
+        let out = input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(a)]);
+        assert_ne!(out.platform_output.cursor_icon, egui::CursorIcon::None, "the mouse has its pointer");
     }
 
     /// Any Markdown or text file, inside the Notes folder or not, gets its own container at its first drawing; its text file
@@ -3269,5 +3594,35 @@ mod tests {
         assert_eq!(group(999), "999");
         assert_eq!(short("abcdef", 4), "abc…");
         assert_eq!(short("abcd", 4), "abcd");
+    }
+
+    /// What is on the page is what is in its file, also when the file was written while something was being rubbed out: the pen
+    /// comes and what the hand rubbed out is back, or Draw is switched off.
+    #[test]
+    fn what_was_being_rubbed_out_is_in_the_file_as_on_the_page() {
+        for pen_comes in [true, false] {
+            let d = Scratch::new("ink-rubbed");
+            let ctx = egui::Context::default();
+            let md = d.0.join("Notes/r.md");
+            let mut app = drawing(&d, &ctx, &md, "# R\n\nText.\n");
+            app.lib.data.finger = true;
+            let a = on_page(&app, 10.0, 60.0);
+            for y in [0.0, 60.0] {
+                pen_stroke(&ctx, &mut app, &[a + vec2(0.0, y), a + vec2(100.0, y)]);
+            }
+            app.tools.tool = canvas::Tool::Eraser;
+            input_frame(&ctx, &mut app, touch::tests::touch(5, egui::TouchPhase::Start, a + vec2(50.0, 0.0)));
+            assert_eq!(strokes(&app).len(), 1);
+            app.keep_pages(None);
+            if pen_comes {
+                with_pen(&ctx, &mut app, &[near(a + vec2(0.0, 200.0), 0.0)]);
+            } else {
+                input_frame(&ctx, &mut app, vec![key(Key::D, Modifiers::COMMAND | Modifiers::SHIFT)]);
+                input_frame(&ctx, &mut app, vec![]);
+            }
+            assert_eq!(strokes(&app).len(), if pen_comes { 2 } else { 1 });
+            app.keep_pages(None);
+            assert_eq!(mtzy::read(&d.0.join("Notes/r.mtzy"), &md).unwrap().ink.strokes, strokes(&app), "the pen comes: {pen_comes}");
+        }
     }
 }
