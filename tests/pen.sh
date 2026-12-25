@@ -260,6 +260,17 @@ switch() {
     keep; stop
 }
 
+# Draw switched off with the tip down: the stroke stays as far as it came, and the pen draws no more
+lifted() {
+    start; draw_on
+    near 500 400; in_hand
+    drag 420 300 720 300 50 50; ctl key ctrl+shift+d
+    saved "the stroke is there" 'len(s) == 1 and s[0].v and s[0].x[-1] - s[0].x[0] > 295'
+    ctl pen-move 720 500 0.5; ctl pen-up
+    AT='[(560, 300), (720, 400)]' seen "on the screen too, and no more" 'say[0] > 1 and say[1] < 0.2'
+    keep; stop
+}
+
 # the Draw switch on, off and on again before the desktop has answered to the first: the desktop is held up in between, so that
 # it hears of all three at once
 flicked() {
@@ -375,10 +386,10 @@ unplugged() {
     keep; stop
 }
 
-# ending while the pen draws, in every way there is
+# ending while the pen draws, in every way there is: the stroke is kept as far as it came
 endings() {
     local way
-    for way in close quit; do
+    for way in close quit logout terminal; do
         start; draw_on
         near 500 400; in_hand
         stroke 420 300 720 300 50 50; saved "a stroke" 'len(s) == 1'
@@ -386,8 +397,10 @@ endings() {
         case $way in
             close) ctl close "$id"; ended 0 ;;
             quit) ctl key ctrl+shift+w; ended 0 ;;
+            logout) kill -TERM "$app"; ended 0 ;;
+            terminal) kill -HUP "$app"; ended 0 ;;
         esac
-        saved "$way: what was finished is there" 'len(s) == 1'
+        saved "$way: all of it is there" 'len(s) == 2 and s[1].x[-1] - s[1].x[0] > 295'
         ctl pen-out
     done
 }
@@ -399,14 +412,14 @@ killed() {
     drag 420 340 720 340 50 50
     kill -9 "${pids[1]}"
     ended 1
-    saved "the desktop gone: what was finished is there" 'len(s) == 1'
+    saved "the desktop gone: all of it is there" 'len(s) == 2'
 }
 
 /usr/bin/dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --nofork > /dev/null 2>&1 & pids+=($!)
 /run/ygg/src/target/debug/yggdrasil-compositor --headless --size 1920x1080 > $OUT/compositor.log 2>&1 & pids+=($!)
 until_ "the compositor is up" ctl outputs
 for s in $work/run/wayland-*; do [[ $s =~ /wayland-[0-9]+$ ]] && export WAYLAND_DISPLAY=${s##*/}; done
-for case in pressure eraser switch flicked window palm places unplugged endings killed; do
+for case in pressure eraser switch lifted flicked window palm places unplugged endings killed; do
     [[ $case =~ ${ONLY:-.} ]] || continue
     echo "== $case"
     (trap '[ -z "$app" ] || kill -9 $app; ctl pen-out > /dev/null 2>&1' EXIT; $case) || wrong=$((wrong + 1))

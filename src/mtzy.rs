@@ -16,9 +16,11 @@
 //! out of it) never stops its note from opening and is never written over: drawing on that note is refused, with a word why.
 //! Reading is capped (`MAX_FILE`, `MAX_ENTRIES`, `MAX_TOTAL`), so a zip bomb is refused before it is unpacked. A write goes
 //! to a temporary file in the same folder, flushed to the disk, renamed over the old one, and the folder is flushed too: a
-//! crash or a power cut at any moment leaves the old container or the new one, never half of one.
+//! crash or a power cut at any moment leaves the old container or the new one, never half of one. keeper.rs does the writing, on a
+//! thread of its own.
 
 use crate::cache;
+use crate::files;
 use crate::ink::{self, Sheet};
 use crate::page;
 use serde::{Deserialize, Serialize};
@@ -342,6 +344,33 @@ fn put(path: &Path, note: &Path, bytes: &[u8]) -> Result<(), String> {
 pub fn write(path: &Path, note: &Path, sheet: &mut Sheet, text: &str, generation: u64) -> Result<(), String> {
     let bytes = pack(note, sheet, text, generation)?;
     put(path, note, &bytes)
+}
+
+/// Why a page was not written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Refused {
+    /// Its container cannot be read (`unreadable`): it is left as it is, and the note is not drawn on.
+    Damaged(String),
+    /// This time it did not go (why).
+    Failed(String),
+}
+
+/// What a person is told of a container that cannot be read.
+pub fn unreadable(container: &Path, why: &str) -> String {
+    format!("The drawing in {} could not be read ({why}); it is left as it is, and this note is not drawn on", name_of(container))
+}
+
+/// The page of `note` in its container beside it: made at the first drawing, written again as it is drawn, and removed once
+/// nothing is left on the page. One that cannot be read, or is marked read-only, is never written over.
+pub fn keep(note: &Path, sheet: &mut Sheet, text: &str, generation: u64) -> Result<(), Refused> {
+    let kept = match find(note) {
+        Found::Damaged { path, why, .. } => return Err(Refused::Damaged(unreadable(&path, &why))),
+        Found::Ours(c) if files::read_only(&c) => Err(format!("{} is read-only", name_of(&c))),
+        Found::Ours(c) if sheet.is_empty() => fs::remove_file(&c).map_err(|e| e.to_string()),
+        Found::Missing { .. } if sheet.is_empty() => Ok(()),
+        Found::Ours(c) | Found::Missing { create: c } => write(&c, note, sheet, text, generation),
+    };
+    kept.map_err(Refused::Failed)
 }
 
 /// The container at `path` made to name `note` (after the note was moved or renamed with it): its manifest written again,

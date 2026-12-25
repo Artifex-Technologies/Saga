@@ -13,8 +13,9 @@
 //! ignored while the pen is near (touch.rs).
 //!
 //! Light: nothing runs while nothing changes. The window is drawn on input only; the cache is written by a thread of its own
-//! half a second after the last change (and at least every two seconds while changes keep coming); besides that only the Undo
-//! bar's and a message's end wake it.
+//! half a second after the last change (and at least every two seconds while changes keep coming), and so are the drawings
+//! (keeper.rs); besides that only the Undo bar's and a message's end wake it. Told to end by a signal (signals.rs), it closes its
+//! window as a click on × does, and everything is written first.
 
 mod cache;
 mod canvas;
@@ -24,6 +25,7 @@ mod find;
 mod highlight;
 mod ink;
 mod instance;
+mod keeper;
 mod library;
 mod md;
 mod mtzy;
@@ -32,6 +34,7 @@ mod page;
 mod pen;
 mod session;
 mod sidebar;
+mod signals;
 mod tiles;
 mod touch;
 
@@ -46,6 +49,7 @@ use session::{Notice, Session, DEFAULT_FONT_SIZE};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use yggdrasil_ui::chrome;
@@ -57,6 +61,8 @@ const APP_NAME: &str = "Notes";
 /// The cache is written this long after the last change, and at least this often while changes keep coming.
 const WRITE_AFTER: Duration = Duration::from_millis(500);
 const WRITE_AT_LEAST: Duration = Duration::from_secs(2);
+/// A window that was told to end by a signal has begun to within this.
+const CLOSES_WITHIN: Duration = Duration::from_secs(5);
 /// How long a message (Saved, a file that could not be opened) stays in the status bar.
 const NOTE_FOR: Duration = Duration::from_secs(4);
 /// The window is resized by its edge, this wide (yggdrasil-ui's chrome).
@@ -269,6 +275,11 @@ struct App {
     lib: library::Library,
     side: sidebar::Sidebar,
     saver: Saver,
+    keeper: keeper::Keeper,
+    /// The session or the person ended Notes by a signal.
+    told_to_end: Arc<AtomicBool>,
+    /// The window is closing and everything is being written.
+    ending: Arc<AtomicBool>,
     _instance: Option<instance::Guard>,
     /// Where the text (or the formatted page) was drawn last frame: Find's box sits at its top right.
     text_rect: egui::Rect,
@@ -325,6 +336,9 @@ impl App {
         });
         App {
             saver: Saver::start(store, ctx.clone()),
+            keeper: keeper::Keeper::start(ctx.clone()),
+            told_to_end: Arc::default(),
+            ending: Arc::default(),
             seen_rev: s.rev(),
             s,
             lib,
@@ -377,8 +391,16 @@ impl App {
     }
 
     fn open(&mut self, path: &Path) {
+        // a note closed while its drawing could not be written: it opens with what is in memory still
+        let note = mtzy::is_container(path).then(|| mtzy::note_of(path).ok()).flatten().unwrap_or_else(|| path.to_path_buf());
+        let _ = self.keeper.flush(&note);
+        let tabs: Vec<u64> = self.s.tabs.iter().map(|t| t.id).collect();
         match self.s.open(path) {
             Ok(()) => {
+                let t = &mut self.s.tabs[self.s.active];
+                if let Some(sheet) = self.keeper.unwritten(&note).filter(|_| !tabs.contains(&t.id)) {
+                    (t.sheet, t.ink_error, t.ink_failed, t.formatted) = (Some(sheet), None, true, true);
+                }
                 self.focus_editor = true;
                 self.remember(path);
             }
@@ -397,6 +419,8 @@ impl App {
     }
 
     fn save_to(&mut self, i: usize, path: PathBuf) {
+        // (what was drawn before belongs to the old file as well)
+        self.hand_pages();
         let (crlf, bom) = (self.s.tabs[i].crlf, self.s.tabs[i].bom);
         match files::save(&path, &self.s.tabs[i].text, crlf, bom) {
             Ok(stamp) => {
@@ -530,6 +554,7 @@ impl App {
                 self.focus_editor = true;
             }
             Act::Close(t) => {
+                self.lift_pens(Some(t));
                 self.settle_tab(t);
                 self.s.close(t, now);
                 self.focus_editor = true;
@@ -619,6 +644,9 @@ impl App {
             }
             Act::Reread => self.s.check_files(),
             Act::Draw => {
+                if self.lib.data.draw {
+                    self.lift_pens(None);
+                }
                 self.lib.data.draw = !self.lib.data.draw;
                 let r = self.lib.save();
                 self.kept_setting(r);
@@ -673,7 +701,11 @@ impl App {
                 }
                 (self.anchor, self.anchor_until) = (frag, None);
             }
-            page::Target::File(p, _) => page::open_external(&p.to_string_lossy()),
+            page::Target::File(p, _) => {
+                // (it may be a drawing, or beside one)
+                self.keep_pages(None);
+                page::open_external(&p.to_string_lossy())
+            }
             page::Target::Missing(p) => self.say(format!("Not found: {p}")),
         }
     }
@@ -1689,33 +1721,119 @@ impl App {
         self.s.ink_changed(i);
     }
 
-    /// The pages whose ink changed (only tab `only`, if given) written to their containers beside their notes: made at the
-    /// first drawing, written again as it is drawn, and removed once nothing is left on the page. A container that cannot be
-    /// read is never written over: the tab stops drawing and says why.
+    /// A signal to end closes the window, which writes everything first (`on_exit`). A window that does not come to it (its screen is
+    /// gone) is not waited for: then what was handed over is written, and Notes ends.
+    fn listen(&self, ctx: &egui::Context) {
+        let (told, ending, finish, ctx) = (self.told_to_end.clone(), self.ending.clone(), self.keeper.finisher(), ctx.clone());
+        signals::listen(move || {
+            told.store(true, Ordering::SeqCst);
+            let since = Instant::now();
+            while !ending.load(Ordering::SeqCst) && since.elapsed() < CLOSES_WITHIN {
+                ctx.request_repaint();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            finish();
+            // (the window came to it: it ends Notes itself)
+            while ending.load(Ordering::SeqCst) {
+                std::thread::park();
+            }
+        });
+    }
+
+    /// Told to end by a signal: the window closes.
+    fn heed(&self, ctx: &egui::Context) {
+        if self.told_to_end.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.request_repaint();
+        }
+    }
+
+    /// The pages whose ink changed handed over to be written to their containers beside their notes (keeper.rs).
+    fn hand_pages(&mut self) {
+        for t in self.s.tabs.iter_mut().filter(|t| t.ink_unsaved) {
+            t.ink_unsaved = false;
+            if let (Some(note), Some(sheet)) = (&t.path, &t.sheet) {
+                self.keeper.hand(keeper::Page::of(note, sheet, &t.text, t.generation));
+            }
+        }
+    }
+
+    /// The pages (only tab `only`'s, if given) as they are now are on the disk when this returns, or could not be written.
     pub(crate) fn keep_pages(&mut self, only: Option<usize>) {
-        for i in 0..self.s.tabs.len() {
-            if only.is_some_and(|o| o != i) || !self.s.tabs[i].ink_unsaved {
+        self.hand_pages();
+        match only {
+            Some(i) => {
+                if let Some(note) = self.s.tabs.get(i).and_then(|t| t.path.as_deref()) {
+                    let _ = self.keeper.flush(note);
+                }
+            }
+            None => self.keeper.flush_all(),
+        }
+        self.hear_keeper();
+    }
+
+    /// The files of a note change their names or places in `change`, which gives its new path and what else it found out: its page
+    /// is written first, and none is while they move. Its tab and a page that could not be written follow it.
+    pub(crate) fn move_note<T, E>(
+        &mut self,
+        note: &Path,
+        change: impl FnOnce(&mut library::Library) -> Result<T, E>,
+        new: impl FnOnce(&T) -> Option<PathBuf>,
+    ) -> Result<T, E> {
+        self.hand_pages();
+        let _ = self.keeper.flush(note);
+        self.hear_keeper();
+        let still = self.keeper.still();
+        let done = change(&mut self.lib);
+        if let Some(new) = done.as_ref().ok().and_then(new) {
+            self.s.moved(note, &new);
+            self.keeper.moved(note, &new);
+        }
+        drop(still);
+        done
+    }
+
+    /// What became of the drawings that were handed over: a container that cannot be read is never written over, and the tab stops
+    /// drawing and says why; one that could not be written is said too, and the tab's ink counts as unsaved until it is.
+    fn hear_keeper(&mut self) {
+        for (note, news) in self.keeper.news() {
+            let closed = self.s.closed.as_mut().map(|c| &mut c.tab);
+            for t in self.s.tabs.iter_mut().chain(closed).filter(|t| t.path.as_deref() == Some(&note)) {
+                t.ink_failed = matches!(news, keeper::News::Failed(_));
+                if let keeper::News::Damaged(why) = &news {
+                    t.ink_error = Some(why.clone());
+                }
+            }
+            match news {
+                keeper::News::Failed(e) | keeper::News::Damaged(e) => self.say(format!("The drawing could not be kept: {e}")),
+                keeper::News::Kept => self.say("The drawing is saved now"),
+            }
+        }
+    }
+
+    /// What is being drawn (on tab `only`, or on any) is on its page as it is now, as if the pen had been lifted.
+    fn lift_pens(&mut self, only: Option<usize>) {
+        for i in (0..self.s.tabs.len()).filter(|i| only.is_none_or(|o| o == *i)) {
+            let id = self.s.tabs[i].id;
+            let kept = self.s.tabs[i].ink_error.is_none() && self.s.tabs[i].path.as_deref().is_some_and(mtzy::drawable);
+            if !kept || !self.canvases.get(&id).is_some_and(canvas::Canvas::busy) {
                 continue;
             }
-            let t = &mut self.s.tabs[i];
-            t.ink_unsaved = false;
-            let (Some(note), Some(sheet)) = (t.path.clone(), t.sheet.as_mut()) else { continue };
-            let kept = match mtzy::find(&note) {
-                mtzy::Found::Damaged { path, why, .. } => {
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let e = format!("The drawing in {name} could not be read ({why}); it is left as it is, and this note is not drawn on");
-                    t.ink_error = Some(e.clone());
-                    Err(e)
-                }
-                mtzy::Found::Ours(c) if files::read_only(&c) => {
-                    Err(format!("{} is read-only", c.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))
-                }
-                mtzy::Found::Ours(c) if sheet.is_empty() => std::fs::remove_file(&c).map_err(|e| e.to_string()),
-                mtzy::Found::Missing { .. } if sheet.is_empty() => Ok(()),
-                mtzy::Found::Ours(c) | mtzy::Found::Missing { create: c } => mtzy::write(&c, &note, sheet, &t.text, t.generation),
-            };
-            if let Err(e) = kept {
-                self.say(format!("The drawing could not be kept: {e}"));
+            let system = self.system_font();
+            let (t, cv) = (&mut self.s.tabs[i], self.canvases.entry(id).or_default());
+            let plain = t.path.as_deref().is_some_and(mtzy::is_plain);
+            // (a note's first drawing makes it a page)
+            let mut sheet = t.sheet.take().unwrap_or_else(|| {
+                let mut new = ink::Sheet::new(&system, page::BASE_SIZE, ink::block_hashes(&t.text, plain), t.generation, plain);
+                new.set_tops(&cv.tops);
+                new
+            });
+            let changed = canvas::let_go(&mut sheet, cv, &mut self.tools).changed;
+            if changed || !sheet.is_empty() {
+                t.sheet = Some(sheet);
+            }
+            if changed {
+                self.s.ink_changed(i);
             }
         }
     }
@@ -1845,6 +1963,8 @@ impl App {
     /// The cache written half a second after the last change (at least every two seconds while changes keep coming); a wake-up
     /// asked for only when something waits for its time: that write, the Undo bar's end, the message's end.
     fn schedule(&mut self, ctx: &egui::Context, now: Instant) {
+        self.hand_pages();
+        self.hear_keeper();
         if self.s.rev() != self.seen_rev {
             self.seen_rev = self.s.rev();
             self.last_change = now;
@@ -1855,7 +1975,6 @@ impl App {
             if now >= due {
                 // the notes in the Notes folder go to their files with the same beat
                 self.keep_notes(false, None);
-                self.keep_pages(None);
                 self.saver.send(self.s.take_job());
                 self.pending_since = None;
             } else {
@@ -1892,6 +2011,11 @@ impl eframe::App for App {
         self.draw(ui);
     }
 
+    /// (This runs for a window that is out of sight as well, whose `ui` does not.)
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.heed(ctx);
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.split_input(&mut raw.events);
         self.touches.filter(&mut raw.events, self.pen.is_near());
@@ -1904,13 +2028,16 @@ impl eframe::App for App {
 
     /// Closing the window never asks: the tabs are written as they are (a closed tab's Undo ends with the window).
     fn on_exit(&mut self) {
+        self.ending.store(true, Ordering::SeqCst);
+        self.lift_pens(None);
         self.keep_notes(true, None);
-        self.keep_pages(None);
+        self.hand_pages();
         self.s.finish_close();
         if self.s.needs_write() {
             self.saver.send(self.s.take_job());
         }
         self.saver.finish();
+        self.keeper.finish();
         self.pen.end();
     }
 }
@@ -2149,6 +2276,7 @@ fn main() -> ExitCode {
             let mut app = App::new(&cc.egui_ctx, store, s, lib, first);
             app.side.open = side_open;
             app.pen = pen::Pen::of(cc);
+            app.listen(&cc.egui_ctx);
             for f in &files {
                 app.open(f);
             }
@@ -3623,6 +3751,498 @@ mod tests {
             assert_eq!(strokes(&app).len(), if pen_comes { 2 } else { 1 });
             app.keep_pages(None);
             assert_eq!(mtzy::read(&d.0.join("Notes/r.mtzy"), &md).unwrap().ink.strokes, strokes(&app), "the pen comes: {pen_comes}");
+        }
+    }
+
+    // ---------------------------------------------------------------- broken and hostile drawings
+
+    /// How long this thread has worked. (A busy computer makes it wait as well.)
+    fn worked() -> Duration {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a clock every thread has, and ours to write to.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+
+    /// How often a frame's ink covers the whole window, all its triangles put together: what the graphics card has to do.
+    fn covered(out: &egui::FullOutput) -> f32 {
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        fn meshes<'a>(s: &'a egui::Shape, out: &mut Vec<&'a egui::Mesh>) {
+            match s {
+                egui::Shape::Mesh(m) => out.push(m),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| meshes(s, out)),
+                _ => {}
+            }
+        }
+        let of = |m: &egui::Mesh| -> f32 {
+            let area = |t: &[u32]| {
+                let [a, b, c] = [0, 1, 2].map(|k| m.vertices[t[k] as usize].pos);
+                let r = egui::Rect::from_points(&[a, b, c]).intersect(window);
+                let whole = ((b - a).x * (c - a).y - (b - a).y * (c - a).x).abs() / 2.0;
+                if r.is_positive() {
+                    whole.min(r.area())
+                } else {
+                    0.0
+                }
+            };
+            m.indices.chunks(3).map(area).sum::<f32>() / window.area()
+        };
+        let mut all = vec![];
+        out.shapes.iter().for_each(|s| meshes(&s.shape, &mut all));
+        all.into_iter().map(of).sum()
+    }
+
+    /// A note whose drawing has `strokes` is opened and looked at: the window can be used within five seconds, and from then on
+    /// no frame takes long, neither here nor in the graphics card. The window with it.
+    fn usable(name: &str, strokes: Vec<ink::Stroke>) -> (Scratch, egui::Context, App) {
+        usable_with(name, |sheet| sheet.ink.strokes = strokes.into_iter().map(Arc::new).collect())
+    }
+
+    /// The same with whatever `draw` puts on the page.
+    fn usable_with(name: &str, draw: impl FnOnce(&mut ink::Sheet)) -> (Scratch, egui::Context, App) {
+        let start = worked();
+        let (d, ctx, mut app) = opened_with(name, draw);
+        // (unoptimized, everything takes many times as long)
+        let slow = if cfg!(debug_assertions) { 5 } else { 1 };
+        let mut most = 0.0f32;
+        for k in 0..30 {
+            let from = worked();
+            let out = frame(&ctx, &mut app, vec![]);
+            most = most.max(covered(&out));
+            let (took, all) = (worked() - from, worked() - start);
+            assert!(
+                all < Duration::from_secs(5) * slow || took < Duration::from_millis(250) * slow,
+                "{name}: frame {k} took {took:?}, {all:?} after it was opened"
+            );
+        }
+        assert!(app.s.tabs[0].sheet.is_some(), "{name}: opened");
+        assert!(most < 250.0, "{name}: a frame covers the window {most} times");
+        (d, ctx, app)
+    }
+
+    /// A note with whatever `draw` puts on its page, opened with Draw on.
+    fn opened_with(name: &str, draw: impl FnOnce(&mut ink::Sheet)) -> (Scratch, egui::Context, App) {
+        let d = Scratch::new(name);
+        let ctx = egui::Context::default();
+        let note = d.0.join("Notes/h.md");
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        let text = "# H\n\nText.\n";
+        std::fs::write(&note, text).unwrap();
+        let mut sheet = ink::Sheet::new("A", 15.5, ink::block_hashes(text, false), 0, false);
+        draw(&mut sheet);
+        egui_extras::install_image_loaders(&ctx);
+        mtzy::write(&note.with_extension("mtzy"), &note, &mut sheet, text, 0).unwrap();
+        theme::apply(&ctx, true, None);
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+        app.open(&note);
+        app.lib.data.draw = true;
+        (d, ctx, app)
+    }
+
+    /// A scribble of `n` points within a page's width.
+    fn scribble(n: usize) -> Vec<egui::Pos2> {
+        (0..n).map(|i| egui::pos2(400.0 + 380.0 * (i as f32 * 0.7).sin(), 300.0 + 280.0 * (i as f32 * 1.1).cos())).collect()
+    }
+
+    #[test]
+    fn a_line_as_wide_as_the_world_does_not_hold_the_window_up() {
+        for (k, wide) in [1e6f32, 1e30, 3000.0, 100.0].into_iter().enumerate() {
+            for kind in [ink::Kind::Pen, ink::Kind::Highlighter] {
+                let s = ink::Stroke::new(kind, ink::Colour::Text, wide, scribble(20_000), false, None);
+                usable(&format!("wide-{k}-{kind:?}"), vec![s.clone()]);
+                usable(&format!("wide-shaped-{k}-{kind:?}"), vec![s.with_nibs(vec![nib::Nib { wide: 10.0, dark: 1.0 }; 20_000])]);
+            }
+        }
+    }
+
+    #[test]
+    fn many_broad_lines_over_each_other_do_not_hold_the_window_up() {
+        let line = |k: usize| vec![egui::pos2(0.0, k as f32 / 10.0), egui::pos2(800.0, 500.0)];
+        let broad = |k| ink::Stroke::new(ink::Kind::Marker, ink::Colour::Text, 2000.0, line(k), false, None);
+        usable("many-broad", (0..3000).map(broad).collect());
+    }
+
+    #[test]
+    fn numbers_beyond_any_page_do_not_hold_the_window_up() {
+        let label = |at: egui::Pos2, text: String, size: f32| ink::Label { anchor: None, at, text, colour: ink::Colour::Text, size };
+        for (k, size) in [1e30f32, 1e5, -5.0, 0.0].into_iter().enumerate() {
+            usable_with(&format!("label-{k}"), |s| s.ink.labels = vec![label(egui::pos2(100.0, 50.0), "Large".into(), size)]);
+        }
+        usable_with("label-long", |s| {
+            s.ink.labels =
+                vec![label(egui::pos2(100.0, 50.0), "a word ".repeat(100_000), 18.0), label(egui::pos2(1e30, -1e30), "far".into(), 18.0)]
+        });
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#;
+        for (k, size) in [vec2(1e30, 1e30), vec2(1e5, 1e5), vec2(1e6, 4.0)].into_iter().enumerate() {
+            for place in [ink::Place::Behind, ink::Place::Front] {
+                usable_with(&format!("picture-{k}-{place:?}"), |s| {
+                    let file = s.add_file("p", "svg", svg.to_vec());
+                    s.ink.pictures = vec![ink::Picture { file, anchor: None, at: egui::pos2(-50.0, -50.0), size, place }];
+                });
+            }
+        }
+        usable_with("text", |s| {
+            s.size = 999.0;
+            s.ink.labels = vec![label(egui::pos2(100.0, 50.0), "On a page of large text".into(), 18.0)];
+        });
+        // where a block was
+        let far = |i: usize| egui::pos2(i as f32 * 3.0, if i.is_multiple_of(2) { 1e30 } else { -1e30 });
+        usable_with("tops", |s| {
+            s.set_tops(&[1e38, -1e38]);
+            let line = |a| ink::Stroke::new(ink::Kind::Pen, ink::Colour::Text, 2.0, scribble(200), false, a);
+            s.ink.strokes = vec![Arc::new(line(Some(0))), Arc::new(line(Some(1)))];
+        });
+        usable("far", vec![ink::Stroke::new(ink::Kind::Pencil, ink::Colour::Text, 2.0, (0..2000).map(far).collect(), false, None)]);
+    }
+
+    #[test]
+    fn a_filled_shape_of_very_many_points_does_not_hold_the_window_up() {
+        let n = 100_000;
+        let round = |i: usize| i as f32 / n as f32 * std::f32::consts::TAU;
+        let star = |i: usize| {
+            let r = if i.is_multiple_of(2) { 380.0 } else { 100.0 };
+            egui::pos2(400.0 + r * round(i).cos(), 400.0 + r * round(i).sin())
+        };
+        let ring = |i: usize| egui::pos2(400.0 + 3000.0 * round(i).cos(), 3000.0 + 3000.0 * round(i).sin());
+        let shapes = [("star", (0..n).map(star).collect()), ("ring", (0..n).map(ring).collect()), ("scribble", scribble(n))];
+        for (name, pts) in shapes {
+            let s = ink::Stroke::new(ink::Kind::Rect, ink::Colour::Text, 2.0, pts, true, None);
+            usable(&format!("fill-{name}"), vec![s.filled(Some(ink::Colour::Rgba([200, 30, 30, 255])))]);
+        }
+    }
+
+    #[test]
+    fn a_stroke_still_being_drawn_when_draw_is_switched_off_is_kept() {
+        for shape in [false, true] {
+            for first in [true, false] {
+                let d = Scratch::new("ink-draw-off");
+                let ctx = egui::Context::default();
+                let md = d.0.join("Notes/o.md");
+                let mut app = drawing(&d, &ctx, &md, "# O\n\nText.\n");
+                let a = on_page(&app, 10.0, 60.0);
+                if !first {
+                    pen_stroke(&ctx, &mut app, &[a + vec2(0.0, 90.0), a + vec2(100.0, 90.0)]);
+                }
+                let before = strokes(&app).len();
+                app.tools.tool = if shape { canvas::Tool::Rect } else { canvas::Tool::Pen };
+                input_frame(&ctx, &mut app, touch::tests::pen(true, a));
+                input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(a + vec2(50.0, 10.0))]);
+                input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(a + vec2(90.0, 30.0))]);
+                input_frame(&ctx, &mut app, vec![key(Key::D, Modifiers::COMMAND | Modifiers::SHIFT)]);
+                input_frame(&ctx, &mut app, vec![]);
+                assert!(!app.lib.data.draw);
+                assert_eq!(strokes(&app).len(), before + 1, "a shape: {shape}, the first: {first}");
+                let b = strokes(&app)[before].bbox();
+                assert!((b.width() - 90.0).abs() < 1.0 && (b.height() - 30.0).abs() < 1.0, "{b:?}");
+                // (and the pen, still down, draws no more)
+                input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(a + vec2(90.0, 60.0))]);
+                input_frame(&ctx, &mut app, touch::tests::pen(false, a + vec2(90.0, 60.0)));
+                assert_eq!(strokes(&app).len(), before + 1);
+                app.keep_pages(None);
+                assert_eq!(mtzy::read(&d.0.join("Notes/o.mtzy"), &md).unwrap().ink.strokes, strokes(&app));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- drawings written by a thread of their own
+
+    /// Frames until `done`, as the window draws them while something is on its way.
+    fn frames_until(ctx: &egui::Context, app: &mut App, what: &str, mut done: impl FnMut(&App) -> bool) {
+        let start = Instant::now();
+        while !done(app) {
+            assert!(start.elapsed() < Duration::from_secs(120), "{what}: not within two minutes");
+            input_frame(ctx, app, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A stroke across the page, `k` lines down.
+    fn line_down(ctx: &egui::Context, app: &mut App, k: usize) {
+        let a = on_page(app, 10.0, 60.0 + 12.0 * k as f32);
+        pen_stroke(ctx, app, &[a, a + vec2(60.0, 4.0), a + vec2(120.0, 0.0)]);
+    }
+
+    /// A page of 2000 strokes of shading.
+    fn shaded(sheet: &mut ink::Sheet) {
+        let one = |k: usize| {
+            let (x, y) = ((k % 40) as f32 * 20.0, (k / 40) as f32 * 30.0);
+            let pts = (0..120).map(|i| egui::pos2(x + 30.0 * (i as f32 * 0.7).sin(), y + i as f32)).collect();
+            let nib = |i: usize| nib::Nib::of(ink::Kind::Pencil, 0.5 + 0.3 * (i as f32 * 0.3).sin(), vec2(60.0, 0.0)).unwrap();
+            ink::Stroke::new(ink::Kind::Pencil, ink::Colour::Text, 1.8, pts, false, None).with_nibs((0..120).map(nib).collect())
+        };
+        sheet.ink.strokes = (0..2000).map(|k| Arc::new(one(k))).collect();
+    }
+
+    /// The window goes on while a page is being written, however long that takes; what is drawn meanwhile is in the next write,
+    /// and all of it is on the disk when Notes has ended.
+    #[test]
+    fn ink_drawn_while_a_save_runs_is_in_the_next() {
+        let d = Scratch::new("ink-meanwhile");
+        let ctx = egui::Context::default();
+        let md = d.0.join("Notes/w.md");
+        let mut app = drawing(&d, &ctx, &md, "# W\n\nText.\n");
+        let gate = Arc::new(Mutex::new(()));
+        let (begun, begins) = mpsc::channel();
+        let its = gate.clone();
+        let slow = move |p: &mut keeper::Page| {
+            begun.send(p.sheet.ink.strokes.len()).unwrap();
+            let _open = its.lock().unwrap();
+            p.write()
+        };
+        app.keeper = keeper::Keeper::with(ctx.clone(), keeper::Beat::default(), slow);
+        let shut = gate.lock().unwrap();
+        line_down(&ctx, &mut app, 0);
+        let mut writing = None;
+        frames_until(&ctx, &mut app, "the first write begins", |_| {
+            writing = begins.try_recv().ok();
+            writing.is_some()
+        });
+        assert_eq!(writing, Some(1));
+        // (no frame waits: this would never end)
+        for k in 1..4 {
+            line_down(&ctx, &mut app, k);
+        }
+        assert!(!d.0.join("Notes/w.mtzy").exists());
+        drop(shut);
+        eframe::App::on_exit(&mut app);
+        let now = mtzy::read(&d.0.join("Notes/w.mtzy"), &md).unwrap();
+        assert_eq!((now.ink.strokes.len(), &now.ink.strokes[..]), (4, strokes(&app)));
+        assert_eq!(begins.try_iter().last(), Some(4));
+    }
+
+    /// A stroke is on the disk a little after it was drawn, without anything else being done.
+    #[test]
+    fn a_drawing_is_written_by_itself() {
+        let d = Scratch::new("ink-itself");
+        let ctx = egui::Context::default();
+        let md = d.0.join("Notes/i.md");
+        let mut app = drawing(&d, &ctx, &md, "# I\n\nText.\n");
+        line_down(&ctx, &mut app, 0);
+        let container = d.0.join("Notes/i.mtzy");
+        frames_until(&ctx, &mut app, "written", |_| container.exists());
+        assert_eq!(mtzy::read(&container, &md).unwrap().ink.strokes, strokes(&app));
+        assert!(app.note.is_none(), "and nothing is said of it");
+    }
+
+    /// Notes ends, or the note is closed, with a stroke under the pen: it is kept, a note's first one too.
+    #[test]
+    fn what_is_being_drawn_when_notes_ends_is_kept() {
+        for close in [false, true] {
+            let d = Scratch::new("ink-end");
+            let ctx = egui::Context::default();
+            let md = d.0.join("Notes/e.md");
+            let mut app = drawing(&d, &ctx, &md, "# E\n\nText.\n");
+            let a = on_page(&app, 10.0, 60.0);
+            input_frame(&ctx, &mut app, touch::tests::pen(true, a));
+            input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(a + vec2(50.0, 10.0))]);
+            if close {
+                app.act(&ctx, Act::Close(0), Instant::now());
+            } else {
+                eframe::App::on_exit(&mut app);
+            }
+            assert_eq!(mtzy::read(&d.0.join("Notes/e.mtzy"), &md).unwrap().ink.strokes.len(), 1, "closed: {close}");
+        }
+    }
+
+    /// The note's folder is gone for a while: the person is told, the drawing counts as unsaved and stays (closed and opened again
+    /// too), and once the folder is back it is written without being asked for.
+    #[test]
+    fn a_drawing_that_cannot_be_written_stays_and_is_tried_again() {
+        for closed in [false, true] {
+            let d = Scratch::new("ink-fails");
+            let ctx = egui::Context::default();
+            // (not in the Notes folder: its text is not written by itself)
+            let md = d.0.join("Else/f.md");
+            let mut app = drawing(&d, &ctx, &md, "# F\n\nText.\n");
+            line_down(&ctx, &mut app, 0);
+            app.keep_pages(None);
+            assert!(!app.s.tabs[0].unsaved());
+            std::fs::rename(d.0.join("Else"), d.0.join("away")).unwrap();
+            line_down(&ctx, &mut app, 1);
+            frames_until(&ctx, &mut app, "told", |app| app.note.as_ref().is_some_and(|m| m.0.contains("The drawing could not be kept")));
+            assert!(app.s.tabs[0].unsaved());
+            assert_eq!(mtzy::read(&d.0.join("away/f.mtzy"), &md).unwrap().ink.strokes.len(), 1, "the old one whole");
+            if closed {
+                app.act(&ctx, Act::Close(0), Instant::now());
+                assert!(app.s.closed.is_some(), "can be brought back");
+                app.s.finish_close();
+            }
+            std::fs::rename(d.0.join("away"), d.0.join("Else")).unwrap();
+            if closed {
+                // (opened again at once, or after it was written: the same)
+                app.open(&md);
+                assert_eq!(app.s.tabs[app.s.active].sheet.as_ref().unwrap().ink.strokes.len(), 2);
+            }
+            let there = || mtzy::read(&d.0.join("Else/f.mtzy"), &md).unwrap().ink.strokes.len();
+            frames_until(&ctx, &mut app, "written after all", |app| there() == 2 && !app.s.tabs[app.s.active].unsaved());
+        }
+    }
+
+    /// A keeper that does not write by itself, and fails while `full` is true.
+    fn full_disk(ctx: &egui::Context, full: &Arc<AtomicBool>) -> keeper::Keeper {
+        let (full, long) = (full.clone(), Duration::from_secs(3600));
+        keeper::Keeper::with(ctx.clone(), keeper::Beat { after: long, at_least: long, again: long }, move |p| {
+            if full.load(Ordering::SeqCst) {
+                return Err(mtzy::Refused::Failed("No space left on device".into()));
+            }
+            p.write()
+        })
+    }
+
+    /// The first thing after a stroke is a new name: the drawing is in the container of the new name, whole, and nothing comes back
+    /// under the old one; the same with a write under way, and with a drawing that cannot be written until later.
+    #[test]
+    fn a_note_renamed_while_its_drawing_is_written() {
+        for how in ["waiting", "under way", "failing"] {
+            let d = Scratch::new("ink-rename");
+            let ctx = egui::Context::default();
+            let md = d.0.join("Notes/old.md");
+            let mut app = drawing(&d, &ctx, &md, "# R\n\nText.\n");
+            let full = Arc::new(AtomicBool::new(how == "failing"));
+            app.keeper = full_disk(&ctx, &full);
+            if how == "under way" {
+                let at_once = keeper::Beat { after: Duration::ZERO, ..Default::default() };
+                app.keeper = keeper::Keeper::with(ctx.clone(), at_once, |p| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    p.write()
+                });
+            }
+            for (k, name) in ["new", "newer", "newest"].into_iter().enumerate() {
+                line_down(&ctx, &mut app, 2 * k);
+                line_down(&ctx, &mut app, 2 * k + 1);
+                let now = app.s.tabs[0].path.clone().unwrap();
+                app.side_act(sidebar::Side::Rename(now, name.into()));
+                let now = app.s.tabs[0].path.clone().unwrap();
+                assert!(now.ends_with(format!("{name}.md")));
+                if how != "failing" {
+                    let kept = mtzy::read(&now.with_extension("mtzy"), &now).unwrap();
+                    assert_eq!(kept.ink.strokes, strokes(&app), "{how}: written before the name changed");
+                }
+                line_down(&ctx, &mut app, 2 * k + 7);
+            }
+            app.side_act(sidebar::Side::NewFolder(d.0.join("Notes"), "Work".into()));
+            app.side_act(sidebar::Side::Move(d.0.join("Notes/newest.md"), d.0.join("Notes/Work")));
+            full.store(false, Ordering::SeqCst);
+            eframe::App::on_exit(&mut app);
+            let note = d.0.join("Notes/Work/newest.md");
+            assert_eq!(app.s.tabs[0].path.as_deref(), Some(note.as_path()));
+            assert_eq!(mtzy::read(&d.0.join("Notes/Work/newest.mtzy"), &note).unwrap().ink.strokes, strokes(&app), "{how}");
+            assert_eq!(strokes(&app).len(), 9);
+            let left: Vec<_> = std::fs::read_dir(d.0.join("Notes")).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(left, ["Work"], "{how}: nothing under an old name");
+        }
+    }
+
+    /// A note closed while its drawing cannot be written: opened again it shows all of it, not what its container still has; and an
+    /// empty note made from the sidebar does not go, as one that was never drawn on does.
+    #[test]
+    fn a_closed_note_whose_drawing_waits_is_not_lost() {
+        let d = Scratch::new("ink-waits");
+        let ctx = egui::Context::default();
+        let md = d.0.join("Notes/c.md");
+        let mut app = drawing(&d, &ctx, &md, "# C\n\nText.\n");
+        let full = Arc::new(AtomicBool::new(false));
+        app.keeper = full_disk(&ctx, &full);
+        line_down(&ctx, &mut app, 0);
+        app.keep_pages(None);
+        full.store(true, Ordering::SeqCst);
+        line_down(&ctx, &mut app, 1);
+        app.act(&ctx, Act::Close(0), Instant::now());
+        app.s.finish_close();
+        assert_eq!(mtzy::read(&d.0.join("Notes/c.mtzy"), &md).unwrap().ink.strokes.len(), 1);
+        app.open(&md);
+        let t = &app.s.tabs[app.s.active];
+        assert_eq!(t.sheet.as_ref().unwrap().ink.strokes.len(), 2);
+        assert!(t.unsaved());
+
+        app.side_act(sidebar::Side::NewNote);
+        let i = app.s.active;
+        let new = app.s.tabs[i].path.clone().unwrap();
+        app.s.tabs[i].formatted = true;
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        line_down(&ctx, &mut app, 0);
+        assert_eq!(app.s.tabs[i].sheet.as_ref().unwrap().ink.strokes.len(), 1);
+        app.act(&ctx, Act::Close(i), Instant::now());
+        assert!(new.exists());
+        full.store(false, Ordering::SeqCst);
+        eframe::App::on_exit(&mut app);
+        assert_eq!(mtzy::read(&mtzy::short_of(&new), &new).unwrap().ink.strokes.len(), 1);
+        assert_eq!(mtzy::read(&d.0.join("Notes/c.mtzy"), &md).unwrap().ink.strokes.len(), 2);
+    }
+
+    /// What a frame does for a page that is written, with 2000 strokes of shading on it, is nothing beside a frame's time. (The
+    /// time is ten times what is asked for: this computer may be slow, and busy.)
+    #[test]
+    fn no_frame_waits_for_a_page_of_shading() {
+        let (_d, ctx, mut app) = opened_with("shaded", shaded);
+        frame(&ctx, &mut app, vec![]);
+        for k in 0..5 {
+            line_down(&ctx, &mut app, k);
+            app.s.tabs[0].ink_unsaved = true;
+            let from = worked();
+            app.schedule(&ctx, Instant::now());
+            let took = worked() - from;
+            assert!(took < Duration::from_millis(160), "{took:?}");
+        }
+        let (now, held) = (&app.s.tabs[0].sheet.as_ref().unwrap().ink, app.s.tabs[0].sheet.as_ref().unwrap().still());
+        assert!(now.strokes.iter().zip(&held.ink.strokes).all(|(a, b)| Arc::ptr_eq(a, b)), "shared, not copied");
+        app.keep_pages(None);
+        assert_eq!(app.s.tabs[0].sheet.as_ref().unwrap().ink.strokes.len(), 2005);
+    }
+
+    /// The program that `a_signal_to_end_writes_the_last_stroke` ends (nothing, when it is not started by it).
+    #[test]
+    fn a_window_that_waits_for_a_signal() {
+        let Some(how) = std::env::var_os("NOTES_TEST_SIGNAL") else { return };
+        let d = Scratch(std::env::var_os("NOTES_TEST_DIR").unwrap().into());
+        let ctx = egui::Context::default();
+        let mut app = drawing(&d, &ctx, &d.0.join("Notes/s.md"), "# S\n\nText.\n");
+        // (written by itself not before the signal)
+        let late = keeper::Beat { after: Duration::from_secs(600), at_least: Duration::from_secs(600), ..Default::default() };
+        app.keeper = keeper::Keeper::with(ctx.clone(), late, keeper::Page::write);
+        app.listen(&ctx);
+        line_down(&ctx, &mut app, 0);
+        std::fs::write(d.0.join("ready"), "").unwrap();
+        loop {
+            std::thread::sleep(Duration::from_millis(5));
+            if how == "stuck" {
+                continue;
+            }
+            app.heed(&ctx);
+            let out = input_frame(&ctx, &mut app, vec![]);
+            if out.viewport_output.values().any(|v| v.commands.contains(&ViewportCommand::Close)) {
+                line_down(&ctx, &mut app, 1);
+                eframe::App::on_exit(&mut app);
+                std::process::exit(0);
+            }
+        }
+    }
+
+    /// Told to end by a signal, Notes closes its window and writes everything; a window that does not come to that ends all the
+    /// same, by the signal, with what was handed over written.
+    #[test]
+    fn a_signal_to_end_writes_the_last_stroke() {
+        use std::os::unix::process::ExitStatusExt;
+        for (how, signal, kept) in [("closes", libc::SIGTERM, 2), ("closes", libc::SIGHUP, 2), ("stuck", libc::SIGTERM, 1)] {
+            let d = Scratch::new(&format!("signal-{how}-{signal}"));
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::a_window_that_waits_for_a_signal"])
+                .envs([("NOTES_TEST_SIGNAL", how.as_ref()), ("NOTES_TEST_DIR", d.0.as_os_str())])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            while !d.0.join("ready").exists() && start.elapsed() < Duration::from_secs(120) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // SAFETY: a signal to the child started above, which was not waited for yet.
+            unsafe { libc::kill(child.id() as i32, signal) };
+            let status = child.wait().unwrap();
+            let ended = if how == "stuck" { status.signal() == Some(signal) } else { status.success() };
+            assert!(ended, "{how}, {signal}: {status:?}");
+            let note = d.0.join("Notes/s.md");
+            assert_eq!(mtzy::read(&note.with_extension("mtzy"), &note).unwrap().ink.strokes.len(), kept, "{how}, {signal}");
         }
     }
 }

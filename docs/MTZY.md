@@ -135,7 +135,9 @@ removed, and drawing on that note is off until the container is put right or mov
   format, of a version above 1, or names a path rather than a file;
 - `page.json` cannot be read whole (a kind, colour or place it does not know, broken points, a `v` or `d` with another number of
   values than the stroke has points or with a value out of its range, a `d` without a `v`, a block index past `tops`, fingerprints
-  that do not match `tops` in number, sizes out of range).
+  that do not match `tops` in number, sizes out of range, a number too large to be one, such as `1e39` for a width).
+
+What can be read but lies past what a page can sensibly show does not make a container damaged: see Limits.
 
 Unknown entries with safe names are ignored, so a later version 1 writer may add entries. Picture names in `page.json` are plain
 names; a picture the page names but the zip lacks shows as a framed "Picture not found".
@@ -144,12 +146,35 @@ names; a picture the page names but the zip lacks shows as a framed "Picture not
 
 A container is written whole each time: to a temporary file in the same folder (`.Name.mtzy.notes-<pid>.tmp`), flushed to the
 disk (fsync), renamed over the old one, and then the folder itself is flushed, so the rename is on the disk too. A crash or a
-power cut at any moment leaves either the old container or the new one, never half of one. The file keeps the old container's
+power cut at any moment leaves either the old container or the new one, never half of one (and a disk too full for it keeps the
+old one). The file keeps the old container's
 permissions and extended attributes; a new container takes its note's permissions, so a private note's drawing is private too.
 There is no backup copy beside it.
 
+Saga does this on a thread of its own, one container after another, so the window never waits for the disk while something is
+drawn. Each write holds the page as it was at one moment; a page that has changed again before its turn came is passed over for
+the newer one. Before a note is closed, renamed, moved, copied or named, before another program is given a file, and before Saga
+ends (its window closed, a log-out, SIGTERM, SIGINT or SIGHUP), the last page is written first. One that cannot be written (a full
+disk, a read-only file, a folder that is gone) is said, stays in memory as unsaved, and is tried again after two seconds, then
+less and less often, at least once a minute.
+
 ## Limits
 
+A page may say more than can be drawn. Saga draws it within these limits, so that no file keeps its window from being used, and
+**what is in the file stays as it is**: a number past a limit is written again as it was read, until the thing it belongs to is
+itself changed (made larger or smaller, erased in part). Nothing that can be drawn in Saga itself reaches them.
+
+- A line is drawn at most 12,000 points wide, and one of a negative width not at all. (The broadest line in Saga is 26 points
+  wide; made larger with a selection's corners again and again, it may come near 10,400.)
+- A label's text is drawn from 1 to 200 points large (Saga makes them 6 to 200), and its first 10,000 characters.
+- A closed shape of more than 64 corners is filled in rows, each at least a pixel of the screen high, at most 4096 of them, and
+  fewer when its sides cross them more than 262,144 times in all: its edge is coarser then. (Saga's own shapes have at most 48
+  corners.)
+- A line of very many points, or one that covers its own place very often, appears bit by bit while it is worked on, and the page
+  can be used meanwhile.
+- A page is at most 10,000,000 points tall and is not drawn on beyond that. What a file places further away stays there. Places
+  are counted in single precision, so past some millions of points they are no longer exact to a quarter of a point.
+- A picture made from an SVG is painted with at most 4096 pixels a side and stretched from there.
 - Pictures are copied into the container (at most 64 MB each), so a page with many large photos makes a large file, written
   again as the page changes.
 - The preview has no pictures and no text of the note, only the ink and labels. SVG has no line of a changing width, so a pen's

@@ -630,9 +630,8 @@ impl App {
             Side::Rename(p, name) => {
                 // its text written first, so the renamed file has it
                 self.keep_notes(false, None);
-                match self.lib.rename(&p, &name) {
-                    Ok(new) => {
-                        self.s.moved(&p, &new);
+                match self.move_note(&p, |lib| lib.rename(&p, &name), |new| Some(new.clone())) {
+                    Ok(_) => {
                         self.side.dialog = None;
                         self.side.stale = true;
                     }
@@ -690,15 +689,17 @@ impl App {
     /// A note moved or copied into `dest` (library::relocate); its tab, Recent and Pinned follow a move.
     fn relocate(&mut self, src: &Path, dest: &Path, mode: Mode, outside: bool) {
         self.keep_notes(false, None);
-        match library::relocate(src, dest, mode, outside, &self.lib.tags) {
+        let moves = mode == Mode::Move;
+        let done =
+            self.move_note(src, |lib| library::relocate(src, dest, mode, outside, &lib.tags), |new: &PathBuf| moves.then(|| new.clone()));
+        match done {
             Ok(new) => {
-                if mode == Mode::Move {
-                    self.s.moved(src, &new);
+                if moves {
                     self.lib.renamed(src, &new);
                 }
                 // a note whose links were rewritten: an open tab without edits of its own shows the new text
                 self.s.check_files();
-                let verb = if mode == Mode::Move { "Moved" } else { "Copied" };
+                let verb = if moves { "Moved" } else { "Copied" };
                 self.say(format!("{verb} to {}", folder_label(&self.lib.root, dest)));
             }
             Err(e) => self.say(e),
@@ -719,10 +720,12 @@ impl App {
             if self.lib.is_unnamed(&path) {
                 let text = &self.s.tabs[i].text;
                 let line_done = text.trim_start().contains('\n');
-                if all || i != active || leaving == Some(i) || line_done {
-                    match self.lib.name_from(&path, &text.clone()) {
+                // (without a line there is no name yet, and no reason to wait for its drawing)
+                let names_it = !text.trim().is_empty();
+                if names_it && (all || i != active || leaving == Some(i) || line_done) {
+                    let text = text.clone();
+                    match self.move_note(&path, |lib| lib.name_from(&path, &text), Clone::clone) {
                         Ok(Some(new)) => {
-                            self.s.moved(&path, &new);
                             path = new;
                             self.side.stale = true;
                         }
@@ -750,7 +753,9 @@ impl App {
         if !self.lib.in_notes(&path) {
             return;
         }
-        if self.s.tabs[i].text.is_empty() && self.lib.drop_if_empty(&path) {
+        let t = &self.s.tabs[i];
+        // (its drawing may be in memory only, when it could not be written)
+        if t.text.is_empty() && !t.ink_failed && self.lib.drop_if_empty(&path) {
             self.side.stale = true;
             return;
         }
