@@ -220,9 +220,12 @@ pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 pub fn stage(dir: &Path, tmp_name: &str, bytes: &[u8], mode: u32) -> io::Result<PathBuf> {
     let tmp = dir.join(tmp_name);
     let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?;
-    f.set_permissions(fs::Permissions::from_mode(mode))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
+    let whole = f.set_permissions(fs::Permissions::from_mode(mode)).and_then(|()| f.write_all(bytes)).and_then(|()| f.sync_all());
+    if let Err(e) = whole {
+        // (half a file would only keep a full disk full)
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(tmp)
 }
 

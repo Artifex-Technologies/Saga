@@ -173,7 +173,7 @@ impl<'a> Item<'a> {
     /// (`scale`, `ppp`: as in `Look`.)
     pub fn new(stroke: &'a Stroke, at: Vec2, scale: f32, ppp: f32) -> Item<'a> {
         let id = joined(stroke.uid(), u64::from(at.x.to_bits()) << 32 | u64::from(at.y.to_bits()));
-        let reach = if stroke.parts() == 0 { stroke.margin(scale / ppp) * ppp } else { stroke.reach() * scale } + 2.0;
+        let reach = if stroke.dotted() { stroke.reach() * scale } else { stroke.margin(scale / ppp) * ppp } + 2.0;
         let b = stroke.bbox();
         let bounds = Rect::from_min_max((b.min.to_vec2() * scale + at).to_pos2(), (b.max.to_vec2() * scale + at).to_pos2()).expand(reach);
         Item { stroke, id, at, bounds }
@@ -181,7 +181,7 @@ impl<'a> Item<'a> {
 }
 
 /// How the strokes are drawn: pixels to a page's point, to a screen's point, and the text colour. `mesh`: an even stroke's
-/// triangles, in the screen's points.
+/// triangles, in the screen's points (of a `long` one: those of what is not its line).
 pub struct Look<'a> {
     pub scale: f32,
     pub ppp: f32,
@@ -206,11 +206,17 @@ struct Tile {
 /// A stroke in the middle of being drawn.
 struct Doing {
     id: u64,
-    /// Where it goes on: the stroke's part, and the step in it (an even stroke has no parts: the triangle).
+    /// Some of it is on the tile already.
+    on_tile: bool,
+    /// What of it is triangles is done, or there is nothing like that.
+    laid: bool,
+    /// Where it goes on: the stroke's part, and the step in it (in what is triangles: the triangle).
     part: usize,
     step: usize,
-    /// How dark the line is at each pixel (an even stroke: empty, it is drawn at once).
+    /// How dark the line is at each pixel (empty: there is none beside the triangles).
     mask: Vec<u8>,
+    /// So many of the mask's pixels were looked at since it was seen to have some that the line can still make darker.
+    looked: usize,
 }
 
 /// A frame's time for the work, looked at now and then (a clock costs more than a small triangle).
@@ -241,7 +247,7 @@ impl Tile {
         let id = |k: &u32| items[*k as usize].id;
         let same = of.get(..self.done).is_some_and(|of| of.iter().fold(0, |sum, k| joined(sum, id(k))) == self.sum);
         let other = self.doing.as_ref().is_some_and(|d| Some(d.id) != of.get(self.done).map(id));
-        if !same || other && self.doing.as_ref().is_some_and(|d| d.mask.is_empty()) {
+        if !same || other && self.doing.as_ref().is_some_and(|d| d.on_tile) {
             *self = Tile { picture: self.picture.take(), known: self.known, fresh: true, ..Tile::default() };
         } else if other {
             self.doing = None;
@@ -264,11 +270,25 @@ impl Tile {
     }
 
     fn draw(&mut self, item: &Item, tile: Vec2, look: &mut Look, clock: &mut Clock) -> bool {
-        let shaped = item.stroke.parts() > 0;
-        let mask = if shaped { TILE * TILE } else { 0 };
-        let doing = self.doing.get_or_insert_with(|| Doing { id: item.id, part: 0, step: 0, mask: vec![0; mask] });
-        if !shaped {
-            return doing.even(&mut self.px, item, tile, look, clock);
+        let (parts, triangles) = (item.stroke.parts() > 0, item.stroke.triangles());
+        let mask = if parts { TILE * TILE } else { 0 };
+        let doing = self.doing.get_or_insert_with(|| Doing {
+            id: item.id,
+            on_tile: triangles,
+            laid: !triangles,
+            part: 0,
+            step: 0,
+            mask: vec![0; mask],
+            looked: 0,
+        });
+        if !doing.laid {
+            if !doing.even(&mut self.px, item, tile, look, clock) {
+                return false;
+            }
+            (doing.laid, doing.step) = (true, 0);
+        }
+        if !parts {
+            return true;
         }
         if !doing.line(item, tile, look.scale, clock) {
             return false;
@@ -286,23 +306,36 @@ impl Tile {
 }
 
 impl Doing {
-    /// A line shaped by the pen, onto the mask.
+    /// A line in its parts, onto the mask.
     fn line(&mut self, item: &Item, tile: Vec2, scale: f32, clock: &mut Clock) -> bool {
         let (off, here) = (tile - item.at, Rect::from_min_size(Pos2::ZERO, Vec2::splat(TILE as f32)));
+        let (reach, darkest) = (item.stroke.reach() * scale + 1.0, (item.stroke.darkest().clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         while self.part < item.stroke.parts() {
-            let (reach, line) = (item.stroke.reach() * scale + 1.0, item.stroke.part(self.part));
-            let bounds = line.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_pos((p.to_vec2() * scale).to_pos2())));
+            let (mut bounds, mut points) = (Rect::NOTHING, 0);
+            for p in item.stroke.part(self.part) {
+                (bounds, points) = (bounds.union(Rect::from_pos((p.to_vec2() * scale).to_pos2())), points + 1);
+            }
             if bounds.expand(reach).translate(-off).intersects(here) {
                 let corners = nib::corners(&item.stroke.part_dots(self.part, scale), 1.0);
                 for r in self.step..(corners.len() / 4).max(1) - 1 {
-                    if clock.over(add_step(&mut self.mask, &corners, r, off)) {
+                    let looked = add_step(&mut self.mask, &corners, r, off);
+                    self.looked += looked;
+                    // a broad line soon has all of the tile, however long it goes on
+                    if self.looked > 2 * TILE * TILE {
+                        self.looked = 0;
+                        if self.mask.iter().all(|m| *m >= darkest) {
+                            self.part = item.stroke.parts();
+                            return true;
+                        }
+                    }
+                    if clock.over(looked) {
                         self.step = r + 1;
                         return false;
                     }
                 }
             }
             (self.part, self.step) = (self.part + 1, 0);
-            if clock.over(line.len()) {
+            if clock.over(points) {
                 return false;
             }
         }

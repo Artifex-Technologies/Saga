@@ -248,8 +248,16 @@ struct Writing {
     focus: bool,
 }
 
-/// The strokes' triangles, by the stroke, with the scale, the pixels and the text colour they were made for.
-type Kept = HashMap<u64, ((u32, u32, Color32), Arc<Mesh>)>;
+/// The scale, the pixels and the text colour that a stroke's triangles were made for.
+type Look = (u32, u32, Color32);
+
+/// The strokes' triangles, by the stroke, with how much they cover.
+#[derive(Default)]
+struct Kept {
+    of: HashMap<u64, (Look, Arc<Mesh>, f32)>,
+    /// How many corners they have (`size_of`), all together.
+    size: usize,
+}
 
 /// One layer of the page's ink as it is drawn: the strokes' triangles or, where those do not do, pictures.
 #[derive(Default)]
@@ -284,6 +292,8 @@ pub struct Canvas {
     front: Layer,
     /// The page's column, its scale and the part in view (screen), as last laid out.
     pub view: Option<(Rect, f32, Rect)>,
+    /// Where the text's blocks began then (page units).
+    pub tops: Vec<f32>,
 }
 
 impl Canvas {
@@ -294,6 +304,11 @@ impl Canvas {
         self.picture = None;
         self.writing = None;
         self.live = None;
+    }
+
+    /// Something is being drawn or written that is not on the page yet.
+    pub fn busy(&self) -> bool {
+        self.live.is_some() || self.writing.is_some()
     }
 
     /// Something is selected (Delete removes it).
@@ -328,14 +343,14 @@ pub fn extent(sheet: &Sheet) -> f32 {
         bottom = bottom.max(sheet.origin(s.anchor) + s.bbox().max.y + s.reach() * 2.0);
     }
     for l in &sheet.ink.labels {
-        bottom = bottom.max(sheet.origin(l.anchor) + l.at.y + l.size * 1.5);
+        bottom = bottom.max(sheet.origin(l.anchor) + l.at.y + l.shown_size() * 1.5);
     }
     for p in &sheet.ink.pictures {
         if !p.place.in_layout() || p.anchor.is_none() {
             bottom = bottom.max(sheet.origin(p.anchor) + p.at.y + p.size.y);
         }
     }
-    bottom
+    bottom.min(ink::FAR)
 }
 
 /// The pictures the text makes room for, for page.rs: by the index of their block now.
@@ -348,7 +363,7 @@ pub fn floats(sheet: &Sheet) -> Vec<crate::page::Float> {
         .filter(|(_, p)| p.place.in_layout())
         .filter_map(|(k, p)| {
             let block = sheet.index_of(p.anchor?)?;
-            Some(crate::page::Float { block, place: p.place, size: p.size, x: p.at.x, pic: k })
+            Some(crate::page::Float { block, place: p.place, size: p.size.min(Vec2::splat(ink::FAR)), x: p.at.x, pic: k })
         })
         .collect()
 }
@@ -360,6 +375,22 @@ const MANY: usize = 1 << 20;
 /// buffer for the corners (20 bytes each) and one for the triangles (as much), of 256 MiB at the most, which it doubles when it
 /// needs more: past 128 MiB the program could end. This is 50 for each layer.
 const MOST: usize = 5 << 19;
+
+/// Nor so many triangles that they cover the window more often than this, all put together: a few broad lines that lie over
+/// themselves a thousand times would keep the graphics card busy for seconds. (Dense shading all over it covers it 50 times.)
+const COVERS: f32 = 200.0;
+/// The triangles that are kept have so many corners (`size_of`) at the most.
+const KEPT: usize = 1 << 22;
+
+/// How much `m` covers, its triangles put together.
+fn area_of(m: &Mesh) -> f32 {
+    let at = |k: u32| m.vertices[k as usize].pos;
+    let area = |t: &[u32; 3]| {
+        let (p, q) = (at(t[1]) - at(t[0]), at(t[2]) - at(t[0]));
+        (p.x * q.y - p.y * q.x).abs() / 2.0
+    };
+    m.indices.as_chunks::<3>().0.iter().map(area).sum()
+}
 
 /// What `m` counts for that. (A corner is in few triangles; a file from elsewhere is not asked to keep to that.)
 fn size_of(m: &Mesh) -> usize {
@@ -374,39 +405,45 @@ fn append_moved(out: &mut Mesh, m: &Mesh, d: Vec2) {
 }
 
 /// The triangles of stroke `s` at `scale` (screen points from its block's top-left), the text colour being `text`. (A see-through
-/// line that a pen shaped is darker in them where it crosses itself.)
+/// line that a pen shaped is darker in them where it crosses itself.) Of a `long` one only what is not its line: its fill and an
+/// arrow's head.
 fn mesh_of(s: &Stroke, scale: f32, text: Color32, ppp: f32) -> Mesh {
     let mut tess = Tessellator::new(ppp, TessellationOptions::default(), [1, 1], vec![]);
     let mut mesh = Mesh::default();
     let colour = s.ink(text);
-    let dots = s.dots(scale);
-    if !dots.is_empty() {
-        return nib::strip(&dots, colour, 1.0 / ppp);
+    if !s.long() {
+        let dots = s.dots(scale);
+        if !dots.is_empty() {
+            return nib::strip(&dots, colour, 1.0 / ppp);
+        }
     }
     let pts: Vec<Pos2> = s.pts.iter().map(|p| pos2(p.x * scale, p.y * scale)).collect();
-    let w = (s.width * scale).max(0.6);
+    let w = (s.wide() * scale).max(0.6);
     if let (Some(f), true) = (s.fill, s.closed && pts.len() >= 3) {
         let fc = f.resolve(text);
-        let base = mesh.vertices.len() as u32;
-        for p in &pts {
-            mesh.colored_vertex(*p, fc);
+        let (corners, triangles) = ink::filling(&pts, 1.0 / ppp);
+        for p in corners {
+            mesh.colored_vertex(p, fc);
         }
-        mesh.indices.extend(ink::triangulate(&pts).into_iter().map(|i| base + i));
+        mesh.indices.extend(triangles);
     }
     let disc = |tess: &mut Tessellator, mesh: &mut Mesh, at: Pos2| {
         tess.tessellate_circle(egui::epaint::CircleShape::filled(at, w / 2.0, colour), mesh);
     };
     let size = s.bbox().width().max(s.bbox().height()) * scale;
+    let line = !s.long();
     if pts.len() < 2 || size < 0.5 {
-        if let Some(p) = pts.first() {
+        if let Some(p) = pts.first().filter(|_| line) {
             disc(&mut tess, &mut mesh, *p);
         }
         return mesh;
     }
-    let path = PathShape { points: pts.clone(), closed: s.closed, fill: Color32::TRANSPARENT, stroke: PathStroke::new(w, colour) };
-    tess.tessellate_path(&path, &mut mesh);
+    if line {
+        let path = PathShape { points: pts.clone(), closed: s.closed, fill: Color32::TRANSPARENT, stroke: PathStroke::new(w, colour) };
+        tess.tessellate_path(&path, &mut mesh);
+    }
     // round ends, and round sharp turns, on the inks that are not see-through (a disc would show twice on those)
-    if s.kind.alpha() >= 1.0 && w >= 2.0 {
+    if line && s.kind.alpha() >= 1.0 && w >= 2.0 {
         if !s.closed {
             disc(&mut tess, &mut mesh, pts[0]);
             disc(&mut tess, &mut mesh, pts[pts.len() - 1]);
@@ -449,7 +486,8 @@ fn shape_points(kind: Kind, a: Pos2, b: Pos2) -> (Vec<Pos2>, bool) {
 
 /// A label's place on the page (page units), roughly as drawn.
 fn label_rect(l: &Label, top: f32) -> Rect {
-    Rect::from_min_size(l.at + vec2(0.0, top), vec2((l.text.chars().count().max(1) as f32) * l.size * 0.56, l.size * 1.3))
+    let (size, chars) = (l.shown_size(), l.shown_text().chars().count().max(1));
+    Rect::from_min_size(l.at + vec2(0.0, top), vec2(chars as f32 * size * 0.56, size * 1.3))
 }
 
 /// Where picture `k` is on screen: where the text made room for it, else its own place.
@@ -552,7 +590,9 @@ fn transform_selection(sheet: &mut Sheet, cv: &Canvas, pivot: Pos2, k: f32, d: V
         let abs = l.at + vec2(0.0, sheet.origin(l.anchor));
         let new = pivot + (abs - pivot) * k + d;
         let (anchor, top) = anchor_for(sheet, new.y);
-        sheet.ink.labels[i] = Label { anchor, at: new - vec2(0.0, top), size: (l.size * k).clamp(6.0, 200.0), ..l };
+        // (one that is only moved keeps what its file says)
+        let size = if k == 1.0 { l.size } else { (l.shown_size() * k).clamp(6.0, ink::LARGEST_LABEL) };
+        sheet.ink.labels[i] = Label { anchor, at: new - vec2(0.0, top), size, ..l };
     }
 }
 
@@ -563,19 +603,26 @@ pub fn show(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, 
     sheet.set_tops(&laid.tops);
     let clip = ui.clip_rect();
     cv.view = Some((laid.column, laid.scale, clip));
+    cv.tops.clone_from(&laid.tops);
     if input.draw {
         handle(ui, laid, sheet, cv, tools, input, &mut out);
     } else {
-        // (what is rubbed out is off the page already)
-        out.changed = matches!(cv.live, Some(Live::Erase { any: true, .. }));
-        cv.live = None;
+        out = let_go(sheet, cv, tools);
         cv.sel.clear();
         cv.sel_labels.clear();
-        commit_label(sheet, cv, tools, &mut out);
     }
     paint(ui, laid, sheet, cv, tools, input, pal);
     pictures(ui, laid, sheet, cv, tools, input, &mut out);
     write_label(ui, laid, sheet, cv, tools, &mut out);
+    out
+}
+
+/// What is being drawn or written is on the page as it is now, as if the pen had been lifted: Draw is switched off, or the note is
+/// closed.
+pub fn let_go(sheet: &mut Sheet, cv: &mut Canvas, tools: &mut Tools) -> Outcome {
+    let mut out = Outcome::default();
+    finish(sheet, cv, tools, cv.view.map_or(1.0, |v| v.1), &mut out);
+    commit_label(sheet, cv, tools, &mut out);
     out
 }
 
@@ -798,6 +845,10 @@ fn begin(sheet: &mut Sheet, cv: &mut Canvas, tools: &Tools, p: Pos2, press: Opti
 
 fn update(sheet: &mut Sheet, cv: &mut Canvas, tools: &mut Tools, p: Pos2, press: Option<Press>, s: f32, time: f64) {
     let Some(live) = &mut cv.live else { return };
+    // (no place on a page, but what a broken device may say)
+    if !(p.x.abs() < ink::FAR && p.y.abs() < ink::FAR) {
+        return;
+    }
     match live {
         Live::Ink { kind, pts, nibs, still_at, still_since, straight, edge, .. } => {
             let p = match (tools.ruler, *edge) {
@@ -835,7 +886,7 @@ fn update(sheet: &mut Sheet, cv: &mut Canvas, tools: &mut Tools, p: Pos2, press:
         }
         Live::Erase { any, last } => {
             let r = width(Tool::Eraser, tools.size) / s.max(0.1);
-            let n = ((last.distance(p) / (r / 2.0).max(0.5)).ceil() as usize).max(1);
+            let n = ((last.distance(p) / (r / 2.0).max(0.5)).ceil() as usize).clamp(1, 4096);
             for k in 1..=n {
                 let q = *last + (p - *last) * (k as f32 / n as f32);
                 *any |= erase_at(sheet, q, r, tools.whole);
@@ -986,14 +1037,19 @@ impl Ink<'_> {
 }
 
 /// The triangles of `s` made once, for as long as they look the same.
-fn mesh_kept(cache: &mut Kept, s: &Stroke, ink: &Ink) -> Arc<Mesh> {
+fn mesh_kept(cache: &mut Kept, s: &Stroke, ink: &Ink) -> (Arc<Mesh>, f32) {
     let look = (ink.s.to_bits(), ink.ppp.to_bits(), ink.text);
-    match cache.get(&s.uid()) {
-        Some((k, m)) if *k == look => m.clone(),
+    match cache.of.get(&s.uid()) {
+        Some((k, m, area)) if *k == look => (m.clone(), *area),
         _ => {
             let m = Arc::new(mesh_of(s, ink.s, ink.text, ink.ppp));
-            cache.insert(s.uid(), (look, m.clone()));
-            m
+            let area = area_of(&m);
+            if cache.size + size_of(&m) > KEPT {
+                *cache = Kept::default();
+            }
+            cache.size += size_of(&m);
+            cache.of.insert(s.uid(), (look, m.clone(), area));
+            (m, area)
         }
     }
 }
@@ -1003,7 +1059,8 @@ impl Layer {
     fn draw(&mut self, ctx: &egui::Context, ink: &Ink, behind: bool) -> Vec<(Rect, Shape)> {
         // (strokes out of view keep their triangles while they are on the page; gone ones go)
         let there: std::collections::HashSet<u64> = ink.strokes(behind).map(|(_, s, _)| s.uid()).collect();
-        self.cache.retain(|u, _| there.contains(u));
+        self.cache.of.retain(|u, _| there.contains(u));
+        self.cache.size = self.cache.of.values().map(|(_, m, _)| size_of(m)).sum();
         if !self.many && !ink.strokes(behind).any(|(_, s, _)| s.pictured()) {
             if let Some(m) = self.triangles(ink, ink.o, ink.clip, MANY, ink.strokes(behind)) {
                 (self.tiles, self.held) = Default::default();
@@ -1028,7 +1085,7 @@ impl Layer {
             _ => self.pictures(ctx, ink, behind, moved),
         });
         if left == [None, None] {
-            self.cache.clear();
+            self.cache = Kept::default();
         }
         let (mut shapes, mut room) = (vec![], MOST);
         for (moved, left) in [false, true].into_iter().zip(left) {
@@ -1082,12 +1139,12 @@ impl Layer {
         let strokes = ink.strokes(behind).filter(|(k, ..)| ink.moves(*k) == moved);
         let items = strokes.map(|(_, st, top)| tiles::Item::new(st, top * scale, scale, ink.ppp));
         let items: Vec<tiles::Item> = items.filter(|i| i.bounds.intersects(area)).collect();
-        let mut mesh = |s: &Stroke| mesh_kept(cache, s, ink);
+        let mut mesh = |s: &Stroke| mesh_kept(cache, s, ink).0;
         tiles.fill(ctx, seen, &items, tiles::Look { scale, ppp: ink.ppp, text: ink.text, mesh: &mut mesh })
     }
 
     /// Those of `strokes` that lie on `part` of the window as triangles: each made once, copied where its block is now (the page's
-    /// top-left being at `o`). None when they are more than `most` (`size_of`).
+    /// top-left being at `o`). None when they are more than `most` (`size_of`), or `COVERS`.
     fn triangles<'a>(
         &mut self,
         ink: &Ink,
@@ -1096,7 +1153,7 @@ impl Layer {
         most: usize,
         strokes: impl Iterator<Item = (usize, &'a Arc<Stroke>, Vec2)>,
     ) -> Option<Mesh> {
-        let mut out = Mesh::default();
+        let (mut out, mut covered) = (Mesh::default(), 0.0);
         // (a long one is there as its pictures get done)
         for (k, st, mut top) in strokes.filter(|(_, s, _)| !s.long()) {
             let to_screen = |p: Pos2| o + p.to_vec2() * ink.s;
@@ -1109,12 +1166,17 @@ impl Layer {
                 }
             }
             let r = Rect::from_min_max(to_screen(st.bbox().min + top), to_screen(st.bbox().max + top)).expand(st.margin(ink.s));
-            let mesh = match scaled {
-                Some(m) => Arc::new(m),
+            let (mesh, area) = match scaled {
+                Some(m) => {
+                    let area = area_of(&m);
+                    (Arc::new(m), area)
+                }
                 None if !r.intersects(part) => continue,
                 None => mesh_kept(&mut self.cache, st, ink),
             };
-            if size_of(&out) + size_of(&mesh) > most {
+            covered += area;
+            // (what is no number is too much as well)
+            if size_of(&out) + size_of(&mesh) > most || covered.is_nan() || covered > COVERS * ink.clip.area() {
                 return None;
             }
             append_moved(&mut out, &mesh, to_screen(top.to_pos2()).to_vec2());
@@ -1206,12 +1268,16 @@ fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Too
             continue;
         }
         let mut at = l.at + vec2(0.0, sheet.origin(l.anchor));
-        let mut size = l.size;
+        let mut size = l.shown_size();
         if let (Some((pivot, f, d)), true) = (moving, cv.sel_labels.contains(&k)) {
             at = pivot + (at - pivot) * f + d;
-            size *= f;
+            size = (size * f).min(ink::LARGEST_LABEL);
         }
-        painter.text(to_screen(at), egui::Align2::LEFT_TOP, &l.text, FontId::proportional(size * s), l.colour.resolve(text));
+        let at = to_screen(at);
+        if at.y > clip.bottom() || at.y + size * s * 2.0 < clip.top() {
+            continue;
+        }
+        painter.text(at, egui::Align2::LEFT_TOP, l.shown_text(), FontId::proportional(size * s), l.colour.resolve(text));
     }
     // the selection, with its corner handles
     if cv.has_selection() && (!cv.sel.is_empty() || !cv.sel_labels.is_empty()) {
@@ -1293,6 +1359,9 @@ fn paint(ui: &egui::Ui, laid: &Laid, sheet: &Sheet, cv: &mut Canvas, tools: &Too
     }
 }
 
+/// A drawing (SVG) is painted with at most so many pixels a side (and no more than the graphics card takes), and stretched from there.
+const SHARPEST: f32 = 4096.0;
+
 /// A picture of the page drawn into `r` from the bytes the page keeps: the picture once it is loaded; a frame with its name
 /// when it is missing or cannot be read.
 fn picture_shape(ui: &egui::Ui, sheet: &Sheet, p: &Picture, r: Rect, pal: &Palette) -> Shape {
@@ -1300,7 +1369,8 @@ fn picture_shape(ui: &egui::Ui, sheet: &Sheet, p: &Picture, r: Rect, pal: &Palet
         Some(bytes) => {
             let source =
                 egui::ImageSource::Bytes { uri: sheet.picture_uri(&p.file).into(), bytes: egui::load::Bytes::Shared(bytes.clone()) };
-            egui::Image::new(source).load_for_size(ui.ctx(), r.size())
+            let most = SHARPEST.min(ui.input(|i| i.max_texture_side) as f32) / ui.pixels_per_point();
+            egui::Image::new(source).load_for_size(ui.ctx(), r.size().min(Vec2::splat(most)))
         }
         None => Err(egui::load::LoadError::NotSupported),
     };
@@ -1441,7 +1511,7 @@ fn pictures(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, 
 /// a label left empty goes.
 fn write_label(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, tools: &Tools, out: &mut Outcome) {
     let Some(w) = &mut cv.writing else { return };
-    let size = w.index.and_then(|k| sheet.ink.labels.get(k)).map_or(width(Tool::Text, tools.size), |l| l.size);
+    let size = w.index.and_then(|k| sheet.ink.labels.get(k)).map_or(width(Tool::Text, tools.size), Label::shown_size);
     let at = laid.column.min + w.at.to_vec2() * laid.scale;
     let r = Rect::from_min_size(at, vec2(320.0f32.max(size * laid.scale * 12.0), size * laid.scale * 1.7));
     let resp = ui.put(
@@ -1606,7 +1676,7 @@ mod tests {
         let (ctx, mut layer) = (egui::Context::default(), Layer::default());
         loop {
             let shapes = layer.draw(&ctx, &ink, false);
-            assert!(layer.cache.is_empty());
+            assert!(layer.cache.of.is_empty());
             let empty = |s: &Shape| matches!(s, Shape::Mesh(m) if m.is_empty());
             if !shapes.iter().any(|(_, s)| empty(s)) {
                 return assert!(shapes.len() > 3, "{} pictures", shapes.len());

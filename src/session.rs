@@ -57,8 +57,10 @@ pub struct Tab {
     pub right: bool,
     /// A page (ink.rs): its look, ink and pictures, kept beside the file in its `Name.mtzy` (mtzy.rs), never in the text.
     pub sheet: Option<ink::Sheet>,
-    /// The page's ink changed since it was last written to its container.
+    /// The page's ink changed since it was last handed over to be written to its container (keeper.rs).
     pub ink_unsaved: bool,
+    /// Its container could not be written: the last ink is in memory only, and is tried again.
+    pub ink_failed: bool,
     /// The note's container could not be read (why, in words): it is left as it is, and the note is not drawn on.
     pub ink_error: Option<String>,
     /// The text changed since it was last given to the cache.
@@ -79,10 +81,10 @@ impl Tab {
         t
     }
 
-    /// Text that is nowhere else: an untitled tab with text in it, or a file's tab with edits not saved.
+    /// Something that is nowhere else: an untitled tab's text, a file's tab's edits not saved, or ink that could not be written.
     pub fn unsaved(&self) -> bool {
         if self.path.is_some() {
-            self.dirty
+            self.dirty || self.ink_failed
         } else {
             !self.text.is_empty()
         }
@@ -104,10 +106,7 @@ impl Tab {
 /// The page of the note at `path` from its container (`Name.mtzy`), if it has one; or why its container cannot be read.
 pub fn load_ink(path: Option<&Path>) -> (Option<ink::Sheet>, Option<String>) {
     let Some(note) = path.filter(|p| mtzy::drawable(p)) else { return (None, None) };
-    let unreadable = |c: &Path, why: &str| {
-        let name = c.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Some(format!("The drawing in {name} could not be read ({why}); it is left as it is, and this note is not drawn on"))
-    };
+    let unreadable = |c: &Path, why: &str| Some(mtzy::unreadable(c, why));
     match mtzy::find(note) {
         mtzy::Found::Missing { .. } => (None, None),
         mtzy::Found::Ours(c) => match mtzy::read(&c, note) {
@@ -528,7 +527,7 @@ impl Session {
     pub fn moved(&mut self, old: &Path, new: &Path) {
         let old = crate::library::real(old);
         let mut changed = false;
-        for t in &mut self.tabs {
+        for t in self.tabs.iter_mut().chain(self.closed.as_mut().map(|c| &mut c.tab)) {
             if t.path.as_deref().is_some_and(|p| crate::library::real(p) == old) {
                 t.path = Some(new.to_path_buf());
                 changed = true;
@@ -632,7 +631,7 @@ impl Session {
     }
 
     pub fn needs_write(&self) -> bool {
-        self.index_changed || !self.gone.is_empty() || self.tabs.iter().any(|t| t.unwritten || t.ink_unsaved)
+        self.index_changed || !self.gone.is_empty() || self.tabs.iter().any(|t| t.unwritten)
     }
 
     /// What the cache must write now; from here on the session counts as written.

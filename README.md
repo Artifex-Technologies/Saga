@@ -148,9 +148,12 @@ Markdown; a `.txt` that has a drawing opens on its page.
   own pointer, and it is over the title strip and the window's edges too, so a window can be moved and resized with it. Without
   that protocol, and on X11, the pen draws as the mouse does, and touches are ignored while its tip is down.
 - **Saved as drawn.** The `.mtzy` is written with the tabs' own beat (about half a second after the pen stops; no Ctrl+S), when
-  a tab closes and when the window closes, each time whole and safely: a temporary file in the same folder, flushed to the disk,
+  a tab closes and when Notes ends, at a log-out too, with a stroke still under the pen as far as it came. A thread of its own
+  writes it, so drawing never waits for the disk, each time whole and safely: a temporary file in the same folder, flushed to the disk,
   renamed over the old one, and the folder flushed, so a crash leaves the old drawing or the new one. It keeps its permissions;
   a new one takes its note's. Saving a note as another file (Save as) writes its drawing beside that file too.
+- **A drawing that cannot be written** (a full disk, a read-only file, a folder that is gone) is said in the status bar, counts as
+  unsaved and is tried again by itself until it is written.
 - **A drawing that cannot be read is never lost.** A `.mtzy` that is damaged, from a newer Notes, too large, or with a name in
   it that points outside it, does not keep its note from opening: the text opens as it is, the bar under the menus says the
   drawing could not be read and why, and that note cannot be drawn on, so the file is never written over. Moving the note in
@@ -162,7 +165,9 @@ Markdown; a `.txt` that has a drawing opens on its page.
 straighten it). Each finished stroke is turned into triangles once, kept by the stroke, the scale and the text colour, and
 copied where its block is on each frame; only strokes in view are copied, so a long page redraws cheaply. The ink is drawn in
 the page's own scroll area, over the text, with the paper, the pictures behind the text and the highlighter under it. The pen is
-read by a thread of its own that sleeps until the pen moves.
+read by a thread of its own that sleeps until the pen moves, and the `.mtzy` is written by another that sleeps until something was
+drawn. A broken or hostile `.mtzy` cannot hold the window up either: how far what it says is drawn is in
+[docs/MTZY.md](docs/MTZY.md#limits).
 
 A line that the pen drew with the Pencil is no darker where it crosses itself, however dense the shading is. Such a page keeps its
 ink as pictures of what is in view, drawn once and then only shown, and so does a page with very much ink of any kind. They are
@@ -237,8 +242,8 @@ is cleaned the same way.
 ## Light
 
 An idle window does no work: the text cursor stops blinking ten seconds after the last key (as GTK's does), and nothing else
-wakes it. The tabs are written by one thread that sleeps until there is something to write; the socket's thread sleeps until
-another start knocks.
+wakes it. The tabs are written by one thread that sleeps until there is something to write, and the drawings by another; the
+socket's thread sleeps until another start knocks, and one more until Notes is told to end by a signal.
 
 ## The screenshots
 
@@ -338,6 +343,9 @@ pins made before the move keep working.
   zip, no or a compressed `mimetype`, a newer version, a name with `..` or an absolute one, a page that unpacks past its cap
   (a zip bomb), a broken page and too many entries are all refused, and the file is left byte for byte. The type's
   shared-mime-info file and the desktop file name it.
+- `keeper`: a page changed again before it is written is written once, as it is last; two writes never run at once or change
+  places; the end waits for the write under way and what waits; one that fails is said once, stays and is tried again; nothing is
+  written while a note's files move; a page that breaks the packing holds up no other.
 - `nib`: what pressure and tilt make of each tool's line; a trembling hand's line is calm and its ends are as the pen left
   them; a quick stroke is a curve; the line's shape pixel by pixel (as wide as it should be, no gap in a sharp turn, round ends,
   a tap a round dot).
@@ -370,7 +378,11 @@ pins made before the move keep working.
   and a straightened one are even; no stroke has a hook at its ends. The pen's other end erases whichever tool is chosen, the
   toolbar shows the Eraser and the page does not move for it; a pen that goes in the middle of a stroke leaves it there; its
   mark shows over the page only; the first stroke after the window was moved by its title strip is drawn. A page full of shading
-  is there in the first frame and by its pictures after a few more, and then nothing is drawn any more. Every drawing control is
+  is there in the first frame and by its pictures after a few more, and then nothing is drawn any more. The window goes on while a
+  drawing is written, and what is drawn meanwhile is in the next write; a stroke under the pen is kept when Draw is switched off,
+  the note is closed or Notes ends; a folder gone for a while and a note renamed while its drawing is written lose nothing; SIGTERM
+  and SIGHUP write the last stroke, with a window that hangs too. Lines as wide as the world, shapes of 100,000 corners, giant
+  labels and pictures and places beyond any page leave the window usable, and are written again as they were. Every drawing control is
   named, and only what applies shows (no paper before a page, Undo once there is something to undo, the eraser's two ways with
   the eraser); Ctrl+Z and Ctrl+Shift+Z step the ink; with the switch off the pen leaves no mark. The lasso selects a stroke,
   Delete removes it and Ctrl+Z brings it back. A picture put on a page goes into the `.mtzy` (no assets folder), the text below
@@ -388,8 +400,8 @@ pasted nothing.
 `tests/pen.sh` draws in the real program with the virtual pen of that compositor, in a sandbox, and looks at the screen and at
 the `.mtzy`: pressure and tilt with each tool, the eraser end, a menu and the toolbar by pen, the window moved by the pen, a palm
 beside the pen, screen scales from 1 to 2 and a larger text size with the page zoomed, Draw switched off and on under a resting
-pen, and on and off faster than the compositor answers, the pen unplugged in the middle of a stroke, and the window closed or
-the compositor killed while the pen draws. It is run by hand from an Yggdrasil checkout:
+pen or with its tip down, and on and off faster than the compositor answers, the pen unplugged in the middle of a stroke, and the
+window closed, Notes ended by a signal or the compositor killed while the pen draws. It is run by hand from an Yggdrasil checkout:
 
 ```
 ../Saga/tests/pen.sh --out /tmp/pen
@@ -411,7 +423,7 @@ the compositor killed while the pen draws. It is run by hand from an Yggdrasil c
 - Notes 1.0.0 opens a page drawn with pressure and shows its lines as wide all along; if the page is changed there, the pressure is
   gone from the file.
 - The window moves by the pen on its title strip only after the pen has been over the strip for a moment: put down there at once
-  from the page, its first press does nothing. A stroke still being drawn when the window closes is not kept.
+  from the page, its first press does nothing.
 - A page scales its text with its fixed width, but a few spacings on the page (code blocks' and quotes' margins) are fixed
   points, so at a zoom far from 100 % ink drawn inside a code block or a quote can sit a little off its line (ink follows each
   block's top exactly).
