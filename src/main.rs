@@ -879,7 +879,8 @@ impl App {
         let strip = Frame::new().fill(pal.strip).inner_margin(Margin { left: 8, right: 8, top: 5, bottom: 0 });
         let shown = egui::Panel::top("tabs").frame(strip).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let room = (ui.available_width() - chrome::controls_width() - 40.0).max(80.0);
+                chrome::strip_start(ui, pal);
+                let room = (ui.available_width() - chrome::end_width(ui) - 40.0).max(80.0);
                 if self.s.split.is_some() {
                     let t = &self.s.tabs[self.s.active];
                     ui.add_space(4.0);
@@ -887,8 +888,7 @@ impl App {
                 } else {
                     self.tab_row(ui, pal, None, room, acts);
                 }
-                chrome::drag_area(ui, ui.available_width() - chrome::controls_width());
-                chrome::window_controls(ui, pal);
+                chrome::strip_end(ui, pal);
             });
         });
         shown.response.rect
