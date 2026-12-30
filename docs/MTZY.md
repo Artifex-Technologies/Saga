@@ -24,9 +24,9 @@ read or write it. The code that reads and writes it is `src/mtzy.rs` (the contai
   that is no longer there), the note takes it back, unless a second note of the same name lies beside it. A note moved without
   its `.mtzy` loses nothing: they join again when they are side by side.
 - **Opened by itself.** The desktop knows the type (`application/x-yggdrasil-mtzy`, a kind of zip, glob `*.mtzy`;
-  `yggdrasil-mtzy.xml`), and opening a `.mtzy` opens its note in Saga: the file the manifest names, else (a
-  container that cannot be read, or a manifest naming a file that is gone) the note its own name points to, a Markdown one
-  before a text one.
+  `yggdrasil-mtzy.xml`), and opening a `.mtzy` opens its note in Saga: the note whose whole name it has (`x.md.mtzy`), else
+  the file the manifest names, else (a container that cannot be read, or a manifest naming a file that is gone) the note its
+  own name points to, a Markdown one before a text one.
 
 ## Inside
 

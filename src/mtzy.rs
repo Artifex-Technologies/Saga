@@ -133,19 +133,19 @@ pub fn find(note: &Path) -> Found {
     }
 }
 
-/// The note a container belongs to: the file its manifest names, else (a container that cannot be read, or its note renamed)
-/// the note its own name points to, a Markdown one before a text one.
+/// The note a container belongs to: the one whose whole name it has (`Name.md.mtzy`, as in `find`), else the file its manifest names,
+/// else (a container that cannot be read, or its note renamed) the note its own name points to, a Markdown one before a text one.
 pub fn note_of(container: &Path) -> Result<PathBuf, String> {
     let dir = container.parent().unwrap_or(Path::new("."));
+    let inner = Path::new(container.file_stem().unwrap_or_default());
+    if inner.extension().is_some() && drawable(inner) && dir.join(inner).is_file() {
+        return Ok(dir.join(inner));
+    }
     if let Ok(m) = manifest(container) {
         let p = dir.join(&m.text);
         if p.is_file() {
             return Ok(p);
         }
-    }
-    let inner = Path::new(container.file_stem().unwrap_or_default());
-    if inner.extension().is_some() && drawable(inner) && dir.join(inner).is_file() {
-        return Ok(dir.join(inner));
     }
     let stem = name_of(inner);
     let mut found: Vec<PathBuf> = fs::read_dir(dir)
@@ -487,6 +487,14 @@ pub mod tests {
         assert_eq!(find(&md), Found::Ours(d.0.join("x.md.mtzy")));
         assert_eq!(note_of(&d.0.join("x.mtzy")).unwrap(), txt);
         assert_eq!(note_of(&d.0.join("x.md.mtzy")).unwrap(), md);
+        // Minos copied a note beside itself: its drawing has the copy's whole name, and still names the first one
+        let (copy, its) = (d.0.join("x (2).md"), d.0.join("x (2).md.mtzy"));
+        fs::copy(&md, &copy).unwrap();
+        fs::copy(d.0.join("x.md.mtzy"), &its).unwrap();
+        assert_eq!(manifest(&its).unwrap().text, "x.md");
+        assert_eq!(find(&copy), Found::Ours(its.clone()));
+        assert_eq!(read(&its, &copy).unwrap().ink.strokes.len(), 1);
+        assert_eq!(note_of(&its).unwrap(), copy, "opened by itself it opens the copy");
         // a note renamed with its container elsewhere takes it back
         let e = d.0.join("solo");
         fs::create_dir(&e).unwrap();
