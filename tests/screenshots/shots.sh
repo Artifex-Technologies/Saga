@@ -4,6 +4,7 @@
 #   scripts/screenshots.sh --from ../Saga
 #
 # The notes are made up (tests/screenshots/home).
+# The README's pictures (docs/pictures) are the window cut out of these: 1340x860 from 290,100.
 shots() {
     local notes=/home/example/Documents/Notes
     shot notes                          desktop app saga "$notes/Travel/Coast in May.md"
