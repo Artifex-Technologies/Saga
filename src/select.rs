@@ -380,7 +380,7 @@ fn ground(pal: &Palette) -> Color32 {
 
 /// Which press in quick succession at the same place this one is (egui tells of a double click only when it ends). A slow frame
 /// has several presses.
-fn presses(ui: &egui::Ui, p: Pos2) -> u32 {
+pub fn presses(ui: &egui::Ui, p: Pos2) -> u32 {
     let press = |e: &&Event| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: true, .. });
     let (now, n) = ui.input(|i| (i.time, i.events.iter().filter(press).count() as u32));
     let o = ui.ctx().options(|o| o.input_options);

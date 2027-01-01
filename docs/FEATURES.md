@@ -274,8 +274,9 @@ Saga took over from an older Markdown viewer of mine, which had these. I do not 
 - With the Draw switch off Saga does not read the pen: it is the desktop's pointer, and a drag with it selects as the mouse's does.
 - Find on a formatted page looks inside each run of text, so a match across a change of style (half of it bold) is not found
   there; the source finds it.
-- Very large files are slow and take much memory: up to about 1 MB typing keeps up with the screen; in a 5 MB file each letter
-  takes 50 to 80 ms and the window over 1.2 GB (the measurements are in [BUILDING.md](BUILDING.md#how-fast-it-types-and-its-memory)).
+- A large file is quick to type in as text, but not everywhere: its formatted page is slow (in a 5 MB Markdown file each redraw takes
+  about 0.1 s, in both views too), and so is a file that is one giant line. The measurements are in
+  [BUILDING.md](BUILDING.md#how-fast-it-types-and-its-memory).
 - Files over 8 MB, files that are not UTF-8 text and files with NUL bytes are not opened; the status bar says why.
 - A copy offered only as HTML (no plain text with it) pastes nothing. Browsers and office programs always offer both.
 - Side by side: a tab is in one group at a time (no tab shown in both groups at once); the bar of a file changed elsewhere and

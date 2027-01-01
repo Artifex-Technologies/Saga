@@ -26,6 +26,7 @@ mod highlight;
 mod ink;
 mod instance;
 mod keeper;
+mod large;
 mod library;
 mod md;
 mod mtzy;
@@ -42,7 +43,7 @@ mod touch;
 use cache::Store;
 use eframe::egui::{
     self,
-    text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat},
+    text::{CCursor, CCursorRange},
     vec2, Align, Align2, Button, CornerRadius, FontFamily, FontId, Frame, Key, Layout, Margin, Modifiers, RichText, ScrollArea, Sense,
     TextEdit, ViewportCommand,
 };
@@ -326,6 +327,8 @@ struct App {
     pages: Vec<Parsed>,
     /// Both views of the tabs shown that way, by tab id.
     twins: HashMap<u64, Twin>,
+    /// The editors of the tabs whose text is large, by tab id (the others have egui's text box).
+    large: HashMap<u64, large::Editor>,
     /// What is selected on a page, and whether it is to be copied as the page is drawn.
     selected: Option<Selected>,
     copy_page: bool,
@@ -386,6 +389,7 @@ impl App {
             held: Vec::new(),
             pages: Vec::new(),
             twins: HashMap::new(),
+            large: HashMap::new(),
             selected: None,
             copy_page: false,
             anchor: None,
@@ -1341,6 +1345,8 @@ impl App {
         self.pages.retain(|p| ids.contains(&p.id));
         self.twins.retain(|id, _| ids.contains(id));
         self.canvases.retain(|id, _| ids.contains(id));
+        // (a closed tab's Undo brings its steps back too)
+        self.large.retain(|id, _| self.s.tabs.iter().chain(self.s.closed.as_ref().map(|c| &c.tab)).any(|t| t.id == *id));
         if self.selected.as_ref().is_some_and(|s| !shown.iter().any(|&i| self.s.tabs[i].id == s.tab && self.can_select(i))) {
             self.selected = None;
         }
@@ -1516,14 +1522,26 @@ impl App {
             _ => (&[], 0, false),
         };
         let target = hits.get(current).filter(|_| jump).map(|m| m.chars.clone());
-        if restore || target.is_some() {
-            let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
-            let range = match &target {
-                Some(r) => CCursorRange::two(CCursor::new(r.start), CCursor::new(r.end)),
-                None => CCursorRange { primary: CCursor::new(tab.cursor[0]), secondary: CCursor::new(tab.cursor[1]), h_pos: None },
-            };
-            state.cursor.set_char_range(Some(range));
-            TextEdit::store_state(&ctx, id, state);
+        let range = match &target {
+            Some(r) => Some([r.end, r.start]),
+            None => restore.then_some(tab.cursor),
+        };
+        let had = TextEdit::load_state(&ctx, id);
+        // (not while something is selected: an input method may be composing it)
+        if tab.text.len() >= large::LARGE && !self.large.contains_key(&tab.id) && (had.is_none() || tab.cursor[0] == tab.cursor[1]) {
+            self.large.insert(tab.id, large::Editor::new(&tab.text, had));
+            // (or egui keeps its steps of Undo, each a whole copy of the text, as long as the window is open)
+            ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+        }
+        let mut big = self.large.get_mut(&tab.id);
+        if let Some([to, from]) = range {
+            if let Some(big) = &mut big {
+                big.select(from, to);
+            } else {
+                let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
+                state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(from), CCursor::new(to))));
+                TextEdit::store_state(&ctx, id, state);
+            }
         }
         let focus = front && std::mem::take(&mut self.focus_editor);
         if focus {
@@ -1541,19 +1559,31 @@ impl App {
                 area = area.vertical_scroll_offset(y);
             } else if restore {
                 area = area.scroll_offset(vec2(tab.scroll[0], tab.scroll[1]));
+            } else if let Some(y) = big.as_mut().and_then(|big| big.settle(tab.scroll[1])) {
+                area = area.vertical_scroll_offset(y);
             }
             let out = area.show(ui, |ui| {
+                if let Some(big) = big {
+                    let (target, generation) = (target.as_ref().map(|r| r.start), tab.generation);
+                    let shown = big.show(
+                        ui,
+                        &mut tab.text,
+                        &large::Ask { id, font: &font, pal, wrap, size, hits, current, target, marks, generation },
+                    );
+                    (drawn.ys, drawn.height) = (shown.ys, shown.height);
+                    return (shown.response, shown.cursor);
+                }
                 let origin = ui.min_rect().top();
                 let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, width: f32| {
-                    ui.fonts_mut(|f| {
-                        f.layout_job(layout(buf.as_str(), &font, pal, if wrap { width } else { f32::INFINITY }, hits, current))
-                    })
+                    let hits = hits.iter().enumerate().map(|(n, m)| (m.bytes.clone(), n == current));
+                    let width = if wrap { width } else { f32::INFINITY };
+                    ui.fonts_mut(|f| f.layout_job(large::layout(buf.as_str(), &font, pal, width, hits)))
                 };
                 let edit = TextEdit::multiline(&mut tab.text)
                     .id(id)
                     .font(font.clone())
                     // the frame's own margin: a frame given to a text box replaces its margin
-                    .frame(Frame::NONE.inner_margin(Margin::symmetric(16, 12)))
+                    .frame(Frame::NONE.inner_margin(large::MARGIN))
                     .desired_width(f32::INFINITY)
                     .min_size(size)
                     .lock_focus(true)
@@ -1567,18 +1597,16 @@ impl App {
                 let top = edit.galley_pos.y - origin;
                 drawn.ys = marks.iter().map(|&c| top + edit.galley.pos_from_cursor(CCursor::new(c)).top()).collect();
                 drawn.height = top + edit.galley.rect.height();
-                edit
+                (edit.response.response, edit.cursor_range.map(|r| [r.primary.index.0, r.secondary.index.0]))
             });
-            let edit = out.inner;
-            let _ = edit.response.response.clone().accessible_name(format!("Text of {name}"));
-            changed = edit.response.changed();
+            let (response, at) = out.inner;
+            let _ = response.clone().accessible_name(format!("Text of {name}"));
+            changed = response.changed();
             // the window has one selection: the text's, once the cursor is in it
-            if edit.response.has_focus() {
+            if response.has_focus() {
                 self.selected = None;
             }
-            if let Some(r) = edit.cursor_range {
-                cursor = [r.primary.index.0, r.secondary.index.0];
-            }
+            cursor = at.unwrap_or(cursor);
             let offset = out.state.clamped_offset();
             drawn.offset = offset.y;
             scroll = [offset.x, offset.y];
@@ -2303,41 +2331,6 @@ fn item(ui: &mut egui::Ui, acts: &mut Vec<Act>, text: &str, keys: &str, a: Act) 
         acts.push(a);
         ui.close();
     }
-}
-
-/// The page's text laid out in the font, wrapped at `width` (infinite: not wrapped), Find's matches marked and the current one
-/// in the accent. A match the text no longer has (it changed this frame) is left out.
-fn layout(text: &str, font: &FontId, pal: &Palette, width: f32, hits: &[find::Match], current: usize) -> LayoutJob {
-    let plain = TextFormat::simple(font.clone(), pal.text);
-    let mut job = LayoutJob { text: text.to_owned(), keep_trailing_whitespace: true, ..Default::default() };
-    job.wrap.max_width = width;
-    let section = |r: std::ops::Range<usize>, format| LayoutSection {
-        leading_space: 0.0,
-        wrap_indent: 0.0,
-        byte_range: ByteIndex(r.start)..ByteIndex(r.end),
-        format,
-    };
-    let mut at = 0;
-    for (n, m) in hits.iter().enumerate() {
-        let r = m.bytes.clone();
-        if r.start < at || r.end > text.len() || !text.is_char_boundary(r.start) || !text.is_char_boundary(r.end) {
-            continue;
-        }
-        if r.start > at {
-            job.sections.push(section(at..r.start, plain.clone()));
-        }
-        let format = if n == current {
-            TextFormat { background: pal.accent, color: pal.on_accent(), ..plain.clone() }
-        } else {
-            TextFormat { background: pal.amber.gamma_multiply(0.45), ..plain.clone() }
-        };
-        job.sections.push(section(r.clone(), format));
-        at = r.end;
-    }
-    if at < text.len() || job.sections.is_empty() {
-        job.sections.push(section(at..text.len(), plain));
-    }
-    job
 }
 
 /// The line and column (from 1) of character `at`. (Asked for in every frame, so it goes through the bytes, several times as fast
@@ -3618,10 +3611,17 @@ mod tests {
     }
 
     /// Both views: Ctrl+Shift+E shows a Markdown tab's text on the left and its page on the right. Scrolling either side
-    /// keeps the other at the same heading; typing shows on the page at once; the mode comes back per tab.
+    /// keeps the other at the same heading; typing shows on the page at once; the mode comes back per tab. So it is in the
+    /// editor of large files.
     #[test]
     fn both_views_keep_both_sides_at_the_same_heading_while_scrolling() {
-        let d = Scratch::new("both-views");
+        for large in [false, true] {
+            both_views_scroll_together(large);
+        }
+    }
+
+    fn both_views_scroll_together(large: bool) {
+        let d = Scratch::new(&format!("both-views-{large}"));
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let file = d.0.join("README.md");
@@ -3630,6 +3630,9 @@ mod tests {
         s.open(&file).unwrap();
         theme::apply(&ctx, true, None);
         let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+        if large {
+            app.large.insert(app.s.tabs[0].id, large::Editor::new(&app.s.tabs[0].text, None));
+        }
         frame(&ctx, &mut app, vec![key(Key::E, Modifiers::COMMAND | Modifiers::SHIFT)]);
         let t = &app.s.tabs[0];
         assert!(t.both && !t.formatted, "Ctrl+Shift+E: both views");
@@ -4918,35 +4921,700 @@ mod tests {
         }
     }
 
+    const ROUNDS: usize = 12;
+    const STEPS: usize = 40;
+
+    /// Numbers that look random and are the same at every run.
+    pub struct Dice(pub u64);
+
+    impl Dice {
+        pub fn roll(&mut self, n: usize) -> usize {
+            (self.0, _) = self.0.overflowing_mul(6364136223846793005);
+            self.0 = self.0.wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize % n
+        }
+
+        pub fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+            &of[self.roll(of.len())]
+        }
+    }
+
+    /// What a frame showed of the text: its rows in view with their letters' places and colors, the lines drawn over it (the
+    /// cursor, an input method's underline), what went to the clipboard, and where an input method's window goes.
+    fn seen(app: &App, out: &egui::FullOutput) -> Vec<String> {
+        let area = app.text_rect;
+        let mut seen = vec![];
+        for s in &out.shapes {
+            match &s.shape {
+                egui::Shape::Text(t) if area.contains_rect(s.clip_rect) && t.galley.job.wrap.max_rows == usize::MAX => {
+                    for r in &t.galley.rows {
+                        let at = r.pos + t.pos.to_vec2();
+                        // (out of the view's edges: one editor lays out more there than the other)
+                        if at.y + r.size.y < s.clip_rect.top() || at.y > s.clip_rect.bottom() || r.glyphs.is_empty() {
+                            continue;
+                        }
+                        let letters: Vec<_> = r.visuals.mesh.vertices.iter().map(|v| (v.pos.x.round(), v.pos.y.round(), v.color)).collect();
+                        seen.push(format!("{at:?} {} {:x?}", r.text(), letters));
+                    }
+                }
+                egui::Shape::LineSegment { points, stroke } if area.contains_rect(s.clip_rect) && s.clip_rect.contains(points[0]) => {
+                    seen.push(format!("line {points:.0?} {stroke:?}"));
+                }
+                _ => {}
+            }
+        }
+        seen.extend(out.platform_output.commands.iter().map(|c| format!("{c:?}")));
+        let ime = out.platform_output.ime.iter().filter(|i| area.intersects(i.cursor_rect));
+        seen.extend(ime.map(|i| format!("ime {:.0?}", i.cursor_rect)));
+        seen
+    }
+
+    /// What a frame told a screen reader of the text: all of it, what is selected, and the rows in view with the places of their
+    /// letters and words. The text is in runs, the editor's children: together they are the text.
+    fn told(app: &App, out: &egui::FullOutput) -> Vec<String> {
+        let update = out.platform_output.accesskit_update.as_ref().expect("AccessKit is on");
+        let nodes: HashMap<_, _> = update.nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let editor = nodes.values().find(|n| n.role() == egui::accesskit::Role::MultilineTextInput).expect("the editor");
+        let (mut text, mut begins, mut rows) = (String::new(), HashMap::new(), vec![]);
+        let mut chars = 0;
+        for id in editor.children() {
+            let n = nodes[id];
+            begins.insert(*id, chars);
+            chars += n.character_lengths().len();
+            text += n.value().unwrap();
+            let (b, lines) = (n.bounds().unwrap(), [n.previous_on_line().is_some(), n.next_on_line().is_some()]);
+            if b.y0 >= app.text_rect.top() as f64 && b.y1 <= app.text_rect.bottom() as f64 {
+                let places = n.character_positions().unwrap_or_default().iter().zip(n.character_widths().unwrap_or_default());
+                let places: Vec<_> = places.map(|(x, w)| (x.round(), w.round())).collect();
+                let (b, v) = ([b.x0, b.y0, b.x1, b.y1].map(f64::round), n.value().unwrap());
+                rows.push(format!("{b:?} {v:?} {places:?} {lines:?} {:?} {:?}", n.word_starts(), n.character_lengths()));
+            }
+        }
+        assert!(editor.value() == Some(&text), "the runs are not the text");
+        let root = nodes.iter().filter(|(id, n)| n.children().iter().any(|c| begins.contains_key(c)) && !begins.contains_key(id));
+        assert_eq!(root.count(), 1, "the runs belong to the editor alone");
+        let selected = editor.text_selection().map(|s| [s.anchor, s.focus].map(|p| begins[&p.node] + p.character_index));
+        let mut itself = (*editor).clone();
+        itself.clear_children();
+        itself.clear_value();
+        // (egui says that there is none; the bounds may be reckoned)
+        itself.clear_placeholder();
+        itself.clear_bounds();
+        itself.clear_text_selection();
+        rows.extend([format!("{itself:?}"), format!("selected {selected:?}"), text]);
+        rows
+    }
+
+    /// The editor of large files is given the same input as egui's text box, thousands of keys, clicks, drags, pastes, words of an
+    /// input method, turns of the wheel and steps of Find, and shows, selects, copies, scrolls, writes and tells a screen reader
+    /// the same, also beside the page.
+    #[test]
+    fn a_large_file_is_edited_as_a_small_one() {
+        let mut elsewhere = 0;
+        for round in 0..ROUNDS {
+            let mut dice = Dice(round as u64 * 7919 + 1);
+            let words = [
+                "the",
+                "early",
+                "train",
+                "x",
+                "lighthouse",
+                "a.b",
+                "well-known",
+                "éà",
+                "日本語の文章",
+                "🦊",
+                "(and)",
+                "\t",
+                "  ",
+                "snake_case",
+            ];
+            let text: String = (0..80)
+                .map(|_| {
+                    let n = *dice.pick(&[0, 0, 1, 2, 5, 9, 40, 120]);
+                    (0..n).map(|_| *dice.pick(&words)).collect::<Vec<_>>().join(" ") + "\n"
+                })
+                .collect();
+            let wrap = round % 3 != 2;
+            // (how wide a text is that does not wrap shows in how far it scrolls)
+            let (exact, find, beside) = (round % 2 == 0 || !wrap, round % 4 > 1, round % 6 == 4);
+            let mut both: Vec<(Scratch, egui::Context, App)> = [false, true]
+                .into_iter()
+                .map(|large| {
+                    let d = Scratch::new(&format!("same-{round}-{large}"));
+                    let ctx = egui::Context::default();
+                    ctx.enable_accesskit();
+                    theme::apply(&ctx, true, None);
+                    let mut s = Session::restore(d.store().load());
+                    s.set_text(0, text.clone());
+                    if s.wrap != wrap {
+                        s.toggle_wrap();
+                    }
+                    let id = s.tabs[0].id;
+                    if beside {
+                        (s.tabs[0].path, s.tabs[0].both) = (Some(d.0.join("a.md")), true);
+                    }
+                    let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+                    if large {
+                        let mut big = large::Editor::new(&text, None);
+                        big.exact = exact;
+                        app.large.insert(id, big);
+                    }
+                    if find {
+                        app.open_find(true);
+                        let find = app.find.as_mut().unwrap();
+                        (find.query, find.with, find.focus) = ("train".into(), "ship\nx".into(), false);
+                        app.focus_editor = true;
+                    }
+                    (d, ctx, app)
+                })
+                .collect();
+            let mut time = 1.0;
+            let mut log: Vec<String> = vec![];
+            let mut composing = false;
+            for step in 0..STEPS {
+                let area = both[0].2.text_rect;
+                // (a place on the scroll bar is a part of the whole height, which is only reckoned in the other rounds; the edge of
+                // Find's box lets a click through to the text and takes the keyboard from it)
+                let (bar, top) = (if exact { 0.0 } else { 16.0 }, if find { 90.0 } else { 0.0 });
+                let room = vec2(area.width() - bar, area.height() - top);
+                let at = if room.min_elem() > 0.0 {
+                    area.min + vec2(dice.roll(room.x as usize) as f32, top + dice.roll(room.y as usize) as f32)
+                } else {
+                    egui::Pos2::ZERO
+                };
+                let m = *dice.pick(&[
+                    Modifiers::NONE,
+                    Modifiers::NONE,
+                    Modifiers::SHIFT,
+                    Modifiers::COMMAND | Modifiers::CTRL,
+                    Modifiers::COMMAND | Modifiers::CTRL | Modifiers::SHIFT,
+                ]);
+                let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+                let click = |n: usize| {
+                    let mut e = vec![egui::Event::PointerMoved(at)];
+                    for _ in 0..n {
+                        e.extend([press(at, egui::PointerButton::Primary, true), press(at, egui::PointerButton::Primary, false)]);
+                    }
+                    e
+                };
+                let preedit = |t: &str, r| egui::Event::Ime(egui::ImeEvent::Preedit { text: t.into(), active_range_chars: r });
+                // each inner list is a frame's input
+                let mut act = None;
+                let frames: Vec<Vec<egui::Event>> = match dice.roll(38) {
+                    _ if composing => {
+                        composing = false;
+                        vec![vec![match dice.roll(3) {
+                            0 => egui::Event::Ime(egui::ImeEvent::Commit("日本".into())),
+                            1 => preedit("", None),
+                            _ => egui::Event::Ime(egui::ImeEvent::Commit(String::new())),
+                        }]]
+                    }
+                    0..=5 => vec![vec![egui::Event::Text((*dice.pick(&words)).into())]],
+                    6 | 7 => vec![vec![key(Key::Enter, Modifiers::NONE)]],
+                    8..=14 => {
+                        let keys = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Home, Key::End];
+                        vec![(0..1 + dice.roll(6)).map(|_| key(*dice.pick(&keys), m)).collect()]
+                    }
+                    15 | 16 => vec![vec![key(*dice.pick(&[Key::Backspace, Key::Delete]), m)]],
+                    17 => vec![vec![key(*dice.pick(&[Key::K, Key::U]), ctrl)]],
+                    18 => vec![vec![key(Key::Tab, Modifiers::NONE)]],
+                    19 => vec![vec![key(Key::Home, Modifiers::NONE)], vec![key(Key::Tab, Modifiers::SHIFT)]],
+                    20 => vec![vec![egui::Event::Copy], vec![egui::Event::Cut]],
+                    21 => vec![vec![egui::Event::Paste("one\ntwo\n\nthree".into())]],
+                    // (not beside the page: it comes to rest a little elsewhere when the text changes far from the cursor)
+                    22 | 23 if !beside => vec![vec![key(Key::Z, ctrl)]; 1 + dice.roll(3)],
+                    24 => vec![vec![key(Key::Y, ctrl)]],
+                    25 | 26 => click(1).into_iter().map(|e| vec![e]).collect(),
+                    27 => click(2).into_iter().map(|e| vec![e]).collect(),
+                    28 => {
+                        let to = at + vec2(dice.roll(400) as f32 - 200.0, dice.roll(900) as f32 - 450.0);
+                        vec![
+                            click(1)[..2].to_vec(),
+                            vec![egui::Event::PointerMoved(at + (to - at) / 2.0)],
+                            vec![egui::Event::PointerMoved(to)],
+                            vec![],
+                            vec![press(to, egui::PointerButton::Primary, false)],
+                        ]
+                    }
+                    29 | 30 => vec![
+                        vec![
+                            egui::Event::PointerMoved(at),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: vec2(0.0, dice.roll(1200) as f32 - 600.0),
+                                phase: egui::TouchPhase::Move,
+                                modifiers: Modifiers::NONE,
+                                source: egui::MouseWheelSource::Wheel,
+                            },
+                        ],
+                        vec![],
+                        vec![],
+                    ],
+                    31 => {
+                        composing = true;
+                        vec![vec![preedit("に", None)], vec![preedit("にほん", Some(1..2))]]
+                    }
+                    // (at the text's beginning egui moves what is selected by letters that are not there)
+                    32 if *both[0].2.s.tabs[0].cursor.iter().min().unwrap() >= 2 => {
+                        vec![vec![egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars: 2, after_chars: 1 })]]
+                    }
+                    // (not at the view's edges, and not with Find: for a frame egui has the cursor where it would be without what
+                    // was pasted)
+                    33 if !find && wrap => {
+                        let pos = area.center() + (at - area.center()) / 2.0;
+                        let paste = egui::Event::MiddleClickPaste { pos, text: "middle".into() };
+                        vec![vec![egui::Event::PointerMoved(pos)], vec![paste]]
+                    }
+                    34 | 35 if find => vec![vec![key(Key::F3, *dice.pick(&[Modifiers::NONE, Modifiers::SHIFT]))]],
+                    // (Replace all changes lines above the view, which have to be laid out to be as tall as in the other)
+                    n @ (36 | 37) if find && (n == 36 || exact) => {
+                        act = Some(if n == 36 { Act::ReplaceOne } else { Act::ReplaceAll });
+                        vec![vec![]]
+                    }
+                    _ => vec![vec![]],
+                };
+                for (_, ctx, app) in &mut both {
+                    act.into_iter().for_each(|a| app.act(ctx, a, Instant::now()));
+                }
+                time += *dice.pick(&[0.5, 0.5, 1.2]);
+                let count = frames.len();
+                let clicks = frames.iter().flatten().filter(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. })).count();
+                for (n, events) in frames.into_iter().chain([vec![], vec![], vec![]]).enumerate() {
+                    time += if n >= count { 0.35 } else { 0.02 };
+                    log.push(format!("{step}: {events:?}"));
+                    let shown: Vec<Vec<String>> = both
+                        .iter_mut()
+                        .map(|(_, ctx, app)| {
+                            // (always lit: when a blink begins is not the same for a text that left the view)
+                            ctx.all_styles_mut(|s| s.visuals.text_cursor.blink = false);
+                            let input = egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 500.0))),
+                                focused: true,
+                                time: Some(time),
+                                events: events.clone(),
+                                ..Default::default()
+                            };
+                            let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+                            out.textures_delta.clear();
+                            let mut all = seen(app, &out);
+                            if n > count {
+                                all.extend(told(app, &out));
+                            }
+                            all
+                        })
+                        .collect();
+                    // (in a line of one letter or none egui's double click takes the line break and what follows, which helps nobody)
+                    let b = &both[1].2.s.tabs[0];
+                    let short = b.text.chars().skip(b.cursor[1].saturating_sub(1)).take(3).collect::<String>().contains('\n');
+                    if clicks > 1 && short && n + 1 == count {
+                        let c = both[0].2.s.tabs[0].cursor;
+                        let big = &mut both[1].2;
+                        (big.s.tabs[0].cursor, big.s.tabs[0].restore_view) = (c, true);
+                        both[0].2.s.tabs[0].restore_view = true;
+                    }
+                    let (a, b) = (&both[0].2.s.tabs[0], &both[1].2.s.tabs[0]);
+                    let last = || log[log.len().saturating_sub(12)..].join("\n");
+                    let [f, g] = [0, 1].map(|i| both[i].2.find.as_ref().map(|f| (&f.query, &f.with, f.current, f.hits.len())));
+                    assert_eq!(f, g, "round {round}: Find\n{}", last());
+                    // (where the page's blocks begin in the text, by which both sides scroll; until the next frame a change puts them
+                    // within a line, where this editor only reckons the row)
+                    if let (Some(a), Some(b)) = (both[0].2.twins.get(&a.id), both[1].2.twins.get(&b.id)) {
+                        let far = a.text.iter().zip(&b.text).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                        assert!(far < 90.0, "round {round}: a block {far} off\n{}", last());
+                    }
+                    assert!(a.text == b.text, "round {round}: the text\n{}\n{:?}\n{:?}", last(), a.text, b.text);
+                    // (what is kept of a scroll is a part of a point behind until the cursor moves; `seen` has the real one)
+                    let off = (0..2).map(|d| (a.scroll[d] - b.scroll[d]).abs()).fold(0.0, f32::max);
+                    if n + 1 >= count && exact {
+                        assert!(off < 1.0, "round {round}: the scroll, {:?} and {:?}\n{}", a.scroll, b.scroll, last());
+                    }
+                    if n > count {
+                        assert_eq!(a.cursor, b.cursor, "round {round}: the cursor\n{}", last());
+                        // in the other rounds a scroll may end a little elsewhere, when a line turned out taller than reckoned
+                        // on the way: both go on from the same place
+                        if !exact && off > 0.0 {
+                            assert!(off < 60.0, "round {round}: the scroll, {:?} and {:?}\n{}", a.scroll, b.scroll, last());
+                            elsewhere += 1;
+                            let scroll = a.scroll;
+                            for (_, ctx, app) in &mut both {
+                                for big in app.large.values_mut() {
+                                    ctx.fonts_mut(|f| big.learn_all(f, &app.s.tabs[0].text));
+                                }
+                                (app.s.tabs[0].scroll, app.s.tabs[0].restore_view) = (scroll, true);
+                            }
+                            continue;
+                        }
+                        let other = shown[0].iter().zip(&shown[1]).find(|(a, b)| a != b);
+                        assert!(shown[0] == shown[1], "round {round}: what is shown\n{}\n{other:#?}", last());
+                    }
+                }
+            }
+        }
+        assert!(elsewhere <= ROUNDS * STEPS / 100, "{elsewhere} times another scroll");
+    }
+
+    /// Shift with the mouse makes the selection reach to where it clicks, also far away, and Ctrl+A takes everything: what is
+    /// selected, copied, cut, pasted and brought back is the same in both editors.
+    #[test]
+    fn everything_or_a_far_part_of_a_large_file_is_selected_as_in_a_small_one() {
+        let text: String = (0..300).map(|n| format!("Day {n}: the early train, 日本 🦊, then the path.\n")).collect();
+        let all = text.chars().count();
+        let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+        let did = [false, true].map(|large| {
+            let d = Scratch::new(&format!("shift-{large}"));
+            let ctx = egui::Context::default();
+            let mut s = Session::restore(d.store().load());
+            s.set_text(0, text.clone());
+            let id = s.tabs[0].id;
+            let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+            if large {
+                app.large.insert(id, large::Editor::new(&text, None));
+            }
+            let mut time = 1.0;
+            let mut did = vec![];
+            app.focus_editor = true;
+            later(&ctx, &mut app, &mut time, vec![]);
+            let (near, far) = (app.text_rect.min + vec2(150.0, 40.0), app.text_rect.min + vec2(260.0, 400.0));
+            let click = |at, m| {
+                let (down, up) = (press(at, egui::PointerButton::Primary, true), press(at, egui::PointerButton::Primary, false));
+                [vec![egui::Event::ModifiersChanged(m), egui::Event::PointerMoved(at)], vec![down], vec![up]]
+            };
+            let mut input = [click(near, Modifiers::NONE), click(far, Modifiers::SHIFT), click(near, Modifiers::SHIFT)].concat();
+            // (the anchor stays when the other end is out of view by now)
+            input.extend([vec![egui::Event::ModifiersChanged(Modifiers::NONE)], wheel(near, -3000.0), vec![], vec![], vec![]]);
+            input.extend(click(far, Modifiers::SHIFT));
+            input.extend([vec![egui::Event::ModifiersChanged(Modifiers::NONE)], vec![egui::Event::Copy], vec![key(Key::A, ctrl)]]);
+            input.extend([vec![egui::Event::Cut], vec![egui::Event::Paste("日本\n".into())], vec![key(Key::A, ctrl)]]);
+            input.extend([vec![key(Key::ArrowLeft, Modifiers::NONE)]]);
+            // (where the cursor was is a step of Undo, too)
+            input.extend(vec![vec![key(Key::Z, ctrl)]; 6]);
+            for events in input {
+                let mut out = later(&ctx, &mut app, &mut time, events);
+                let commands = std::mem::take(&mut out.platform_output.commands);
+                later(&ctx, &mut app, &mut time, vec![]);
+                let t = &app.s.tabs[0];
+                did.push((t.cursor, t.text.clone(), format!("{commands:?}")));
+            }
+            did
+        });
+        for (n, (a, b)) in did[0].iter().zip(&did[1]).enumerate() {
+            assert!(a == b, "step {n}: {:?} and {:?}", a.0, b.0);
+        }
+        let far = did[1].iter().map(|d| d.0[0].abs_diff(d.0[1])).filter(|n| *n < all).max().unwrap();
+        assert!(far > 2000 && did[1].iter().any(|d| d.0 == [all, 0]), "{far}");
+        assert!(did[1].iter().any(|d| d.1.is_empty()) && did[1].last().unwrap().1 == text, "cut, and back again");
+    }
+
+    /// A frame of a window with a large text in it, half a second after the last one (so that each is a step of Undo).
+    fn later(ctx: &egui::Context, app: &mut App, time: &mut f64, events: Vec<egui::Event>) -> egui::FullOutput {
+        *time += 1.5;
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0)));
+        let mut out =
+            ctx.run_ui(egui::RawInput { screen_rect, focused: true, time: Some(*time), events, ..Default::default() }, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    /// A text that grows large while it is typed in goes over to the other editor with its cursor and every step of Undo and
+    /// Redo, and not while a word is being composed or something is selected. Each step brings back its text to the letter.
+    #[test]
+    fn a_text_that_grows_large_keeps_its_cursor_and_its_steps() {
+        let d = Scratch::new("grows-large");
+        let ctx = egui::Context::default();
+        let mut s = Session::restore(d.store().load());
+        let start = "Fähre um 7 🦊, then the path along the cliffs.\n".repeat(large::LARGE / 49);
+        let start = start[..start.floor_char_boundary(large::LARGE - 12)].to_string();
+        let middle = start[..start.floor_char_boundary(start.len() / 2)].chars().count();
+        s.set_text(0, start.clone());
+        (s.tabs[0].cursor, s.tabs[0].restore_view) = ([middle; 2], true);
+        let id = s.tabs[0].id;
+        let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+        let mut time = 1.0;
+        app.focus_editor = true;
+        for _ in 0..3 {
+            later(&ctx, &mut app, &mut time, vec![]);
+        }
+        let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+        let mut steps = vec![start];
+        let mut large = vec![];
+        for word in ["one ", "twö ", "3 🦊", "four", "five"] {
+            later(&ctx, &mut app, &mut time, vec![egui::Event::Text(word.into())]);
+            later(&ctx, &mut app, &mut time, vec![]);
+            steps.push(app.s.tabs[0].text.clone());
+            large.push(app.large.contains_key(&id));
+        }
+        assert_eq!(large, [false, false, true, true, true], "over at the third word");
+        let left = TextEdit::load_state(&ctx, egui::Id::unique(("notes-editor", id))).unwrap().undoer();
+        assert!(!left.has_undo(&Default::default()), "egui keeps no copies of the text");
+        assert_eq!(app.s.tabs[0].cursor, [middle + 19; 2], "every word went to the cursor");
+        for _ in 0..2 {
+            for want in steps.iter().rev().skip(1) {
+                later(&ctx, &mut app, &mut time, vec![key(Key::Z, ctrl)]);
+                assert!(app.s.tabs[0].text == *want, "Undo");
+            }
+            for want in &steps[1..] {
+                later(&ctx, &mut app, &mut time, vec![key(Key::Y, ctrl)]);
+                assert!(app.s.tabs[0].text == *want, "Redo");
+            }
+        }
+    }
+
+    /// A word being composed by an input method stays in the editor it was begun in, though the text grows large with it.
+    #[test]
+    fn a_word_being_composed_is_finished_before_the_editor_changes() {
+        let d = Scratch::new("composed-large");
+        let ctx = egui::Context::default();
+        let mut s = Session::restore(d.store().load());
+        let start = "a line\n".repeat(large::LARGE / 7);
+        s.set_text(0, start.clone());
+        let id = s.tabs[0].id;
+        let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+        app.focus_editor = true;
+        let mut time = 1.0;
+        let ime = |e| vec![egui::Event::Ime(e)];
+        later(&ctx, &mut app, &mut time, vec![]);
+        for text in ["に", "にほん", "日本"] {
+            later(&ctx, &mut app, &mut time, ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None }));
+            later(&ctx, &mut app, &mut time, vec![]);
+            assert_eq!(app.s.tabs[0].text, format!("{text}{start}"));
+            assert!(app.s.tabs[0].text.len() >= large::LARGE && !app.large.contains_key(&id), "not while composing");
+        }
+        later(&ctx, &mut app, &mut time, ime(egui::ImeEvent::Commit("日本".into())));
+        later(&ctx, &mut app, &mut time, vec![egui::Event::Text("x".into())]);
+        assert!(app.large.contains_key(&id) && app.s.tabs[0].text == format!("日本x{start}"));
+    }
+
+    /// Scrolling up a large file, what is in view moves as far as the wheel turns, though the lines that come near the view turn
+    /// out taller or shorter than they were reckoned.
+    #[test]
+    fn a_large_file_scrolls_evenly_over_lines_only_reckoned() {
+        let d = Scratch::new("even-scroll");
+        let ctx = egui::Context::default();
+        // (letters that stand closer together in a word than each alone)
+        let words = ["AVATAR", "WAVY", "To", "VAT", "LT", "Yo.", "AWAY", "the", "日本語の文章", "「はい」、"];
+        let mut dice = Dice(5);
+        let text: String =
+            (0..400).map(|n| format!("{n} {}\n", (0..250).map(|_| *dice.pick(&words)).collect::<Vec<_>>().join(" "))).collect();
+        let mut s = Session::restore(d.store().load());
+        s.set_text(0, text.clone());
+        (s.tabs[0].cursor, s.tabs[0].restore_view) = ([0; 2], true);
+        let id = s.tabs[0].id;
+        let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+        app.large.insert(id, large::Editor::new(&text, None));
+        let mut time = 1.0;
+        later(&ctx, &mut app, &mut time, vec![]);
+        app.s.tabs[0].scroll = [0.0, 30_000.0];
+        app.s.tabs[0].restore_view = true;
+        // the first row of each line in view, and how far down it is
+        let heads = |app: &App, out: &egui::FullOutput| -> HashMap<String, f32> {
+            let rows = seen(app, out).into_iter().filter_map(|r| {
+                let (at, t) = r.strip_prefix('[')?.split_once("] ")?;
+                let head = t.split(' ').next().filter(|n| n.parse::<u32>().is_ok())?;
+                Some((head.to_string(), at.split(' ').nth(1)?.parse().ok()?))
+            });
+            rows.collect()
+        };
+        let mut rest = |app: &mut App, events| {
+            ctx.all_styles_mut(|s| s.visuals.text_cursor.blink = false);
+            let mut out = later(&ctx, app, &mut time, events);
+            let mut at_once = 0;
+            for n in 0..12 {
+                out = later(&ctx, app, &mut time, vec![]);
+                at_once += usize::from(n > 6 && out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+            }
+            assert!(at_once < 5, "nothing is drawn while nothing happens");
+            heads(app, &out)
+        };
+        let mut before = rest(&mut app, vec![]);
+        let mut height = app.s.tabs[0].scroll[1];
+        let mut otherwise = 0;
+        for _ in 0..40 {
+            let turned = wheel(app.text_rect.center(), 300.0);
+            let after = rest(&mut app, turned);
+            let moved: Vec<f32> = before.iter().filter_map(|(n, y)| Some(after.get(n)? - y)).collect();
+            assert!(!moved.is_empty() && moved.iter().all(|m| (m - 300.0).abs() < 1.5), "{moved:?}");
+            otherwise += usize::from((height - app.s.tabs[0].scroll[1] - 300.0).abs() > 2.0);
+            (before, height) = (after, app.s.tabs[0].scroll[1]);
+        }
+        // (or this tests nothing)
+        assert!(otherwise > 2, "{otherwise}");
+    }
+
+    /// Where a line wraps, a cursor is at the one row's end or at the next one's beginning. When an input method takes letters away
+    /// before the cursor just there, it is where egui's text box has it.
+    #[test]
+    fn a_cursor_where_a_line_wraps_is_drawn_where_it_was_before() {
+        // (words so long that one with two letters less still does not fit on the row above)
+        let text = "Donaudampfschifffahrtsgesellschaft ".repeat(25);
+        let carets = [false, true].map(|large| {
+            let d = Scratch::new(&format!("wraps-{large}"));
+            let ctx = egui::Context::default();
+            let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+            let id = app.s.tabs[0].id;
+            let mut time = 1.0;
+            let mut carets = vec![];
+            for at in 150..400 {
+                app.s.set_text(0, text.clone());
+                (app.s.tabs[0].cursor, app.s.tabs[0].restore_view, app.focus_editor) = ([at; 2], true, true);
+                if large && app.large.is_empty() {
+                    app.large.insert(id, large::Editor::new(&text, None));
+                }
+                later(&ctx, &mut app, &mut time, vec![]);
+                let delete = egui::ImeEvent::DeleteSurrounding { before_chars: 2, after_chars: 0 };
+                let out = later(&ctx, &mut app, &mut time, vec![egui::Event::Ime(delete)]);
+                carets.push(out.platform_output.ime.map(|i| (at, i.cursor_rect.min.round())));
+            }
+            carets
+        });
+        assert!(carets[0].iter().all(|c| c.is_some()));
+        assert_eq!(carets[0], carets[1]);
+    }
+
+    /// A large file comes back after a restart where it was left, follows what changes it elsewhere, and its editor goes with it.
+    #[test]
+    fn a_large_file_comes_back_where_it_was_and_follows_other_changes() {
+        let d = Scratch::new("large-back");
+        let ctx = egui::Context::default();
+        let file = d.0.join("log.txt");
+        let text: String = (0..20_000).map(|n| format!("Day {n}: the early train, 日本, then the path.\n")).collect();
+        std::fs::write(&file, &text).unwrap();
+        let mut s = Session::restore(d.store().load());
+        s.open(&file).unwrap();
+        let i = s.active;
+        (s.tabs[i].cursor, s.tabs[i].scroll, s.tabs[i].restore_view) = ([400_000, 399_990], [0.0, 150_000.0], true);
+        let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+        let mut time = 1.0;
+        for _ in 0..4 {
+            later(&ctx, &mut app, &mut time, vec![]);
+        }
+        let t = &app.s.tabs[i];
+        assert!(text.len() >= large::LARGE && app.large.contains_key(&t.id) && t.text == text && !t.dirty, "opened and untouched");
+        assert_eq!((t.cursor, t.scroll), ([400_000, 399_990], [0.0, 150_000.0]));
+        // the text becomes another one (Reload, Replace all): the next letter goes into that one
+        let id = t.id;
+        app.s.set_text(i, text.replace("train", "ship"));
+        app.focus_editor = true;
+        later(&ctx, &mut app, &mut time, vec![]);
+        later(&ctx, &mut app, &mut time, vec![egui::Event::Text("X".into())]);
+        let mut want: Vec<char> = text.replace("train", "ship").chars().collect();
+        want.splice(399_990..400_000, ['X']);
+        assert!(app.s.tabs[i].text.chars().eq(want), "typed over what was selected, in the new text");
+        app.s.close(i, Instant::now());
+        later(&ctx, &mut app, &mut time, vec![]);
+        assert!(app.large.contains_key(&id), "Undo may bring the tab back");
+        app.s.finish_close();
+        later(&ctx, &mut app, &mut time, vec![]);
+        assert!(app.large.is_empty(), "nothing of it is kept");
+    }
+
+    /// What a screen reader asks for in a large file: to select (in view and far from it), to put a text in the selection's place,
+    /// and to put another text in the place of all of it.
+    #[test]
+    fn a_screen_reader_selects_and_writes_in_a_large_file() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, Role, TextPosition, TextSelection, TreeId};
+        let d = Scratch::new("large-reader");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut s = Session::restore(d.store().load());
+        // (the last line is longer than a run can be)
+        let text: String =
+            (0..15_000).map(|n| format!("Day {n}: 日本, then the path along the cliffs.\n")).collect::<String>() + &"long ".repeat(300);
+        s.set_text(0, text.clone());
+        let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+        let mut time = 1.0;
+        app.focus_editor = true;
+        let mut out = later(&ctx, &mut app, &mut time, vec![]);
+        let all = text.chars().count();
+        for (from, to) in [(3, 20), (250_000, 250_100), (all, all - 700), (all - 1000, all - 1245), (0, all)] {
+            let (target_node, selection) = {
+                let nodes: HashMap<_, _> =
+                    out.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().map(|(id, n)| (*id, n)).collect();
+                let (id, editor) = nodes.iter().find(|(_, n)| n.role() == Role::MultilineTextInput).unwrap();
+                let position = |at: usize| {
+                    let mut begin = 0;
+                    for id in editor.children() {
+                        let len = nodes[id].character_lengths().len();
+                        if at < begin + len || begin + len == all {
+                            return TextPosition { node: *id, character_index: at - begin };
+                        }
+                        begin += len;
+                    }
+                    unreachable!()
+                };
+                (*id, TextSelection { anchor: position(from), focus: position(to) })
+            };
+            let data = Some(ActionData::SetTextSelection(selection));
+            let ask = ActionRequest { action: Action::SetTextSelection, target_tree: TreeId::ROOT, target_node, data };
+            out = later(&ctx, &mut app, &mut time, vec![egui::Event::AccessKitActionRequest(ask)]);
+            assert_eq!(app.s.tabs[0].cursor, [to, from]);
+            let told = told(&app, &out);
+            assert!(told[told.len() - 2].ends_with(&format!("selected Some([{from}, {to}])")), "{}", told[told.len() - 2]);
+            out = later(&ctx, &mut app, &mut time, vec![]);
+            for (action, want) in [(Action::ReplaceSelectedText, "new 🦊"), (Action::SetValue, "all of it")] {
+                let data = Some(ActionData::Value(want.into()));
+                let ask = ActionRequest { action, target_tree: TreeId::ROOT, target_node, data };
+                later(&ctx, &mut app, &mut time, vec![egui::Event::AccessKitActionRequest(ask)]);
+                let (a, b) = (from.min(to), from.max(to));
+                let chars = |r: std::ops::Range<usize>| text.chars().skip(r.start).take(r.len()).collect::<String>();
+                let want = if action == Action::SetValue { want.into() } else { chars(0..a) + want + &chars(b..all) };
+                assert!(app.s.tabs[0].text == want, "{action:?}");
+                let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+                later(&ctx, &mut app, &mut time, vec![]);
+                out = later(&ctx, &mut app, &mut time, vec![key(Key::Z, ctrl)]);
+                assert!(app.s.tabs[0].text == text, "Undo after {action:?}");
+            }
+        }
+    }
+
     /// How long the window takes for a letter typed in the middle of a large file, from the key to the triangles for the graphics
-    /// card (docs/BUILDING.md says how it is run). A measurement that only prints: it is no part of `cargo test`.
+    /// card, and the memory it takes (docs/BUILDING.md says how it is run). A measurement that only prints: it is no part of
+    /// `cargo test`. "long lines" are paragraphs that wrap; the screen reader and Find make more work of a letter.
     #[test]
     #[ignore = "a measurement: cargo test --release -- --ignored --nocapture typing_in_a_large_file"]
     fn typing_in_a_large_file() {
-        for (size, name) in [(1_000_000, "1 MB"), (5_000_000, "5 MB")] {
+        for (size, name, per_line) in [(1_000_000, "1 MB", 1), (5_000_000, "5 MB", 1), (5_000_000, "5 MB, long lines", 20)] {
             let d = Scratch::new("typing");
             let ctx = egui::Context::default();
             // (no two lines alike: egui lays out a line it has already only once)
-            let line = |n| format!("Day {n}: the early train, then the path along the cliffs as far as the lighthouse.\n");
-            let text: String = (0..size / line(10_000).len()).map(line).collect();
+            let sentence = |n| format!("Day {n}: the early train, then the path along the cliffs as far as the lighthouse.");
+            let end = |n| if n % per_line == per_line - 1 { "\n" } else { " " };
+            let text: String = (0..size / (sentence(10_000).len() + 1)).map(|n| sentence(n) + end(n)).collect();
             let mut s = Session::restore(d.store().load());
             s.set_text(0, text);
             s.tabs[0].cursor = [size / 2; 2];
             s.tabs[0].restore_view = true;
             let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
-            let mut step = |events: Vec<egui::Event>| {
+            let step = |app: &mut App, events: Vec<egui::Event>| {
                 let start = Instant::now();
-                let out = frame(&ctx, &mut app, events);
+                let out = frame(&ctx, app, events);
                 ctx.tessellate(out.shapes, out.pixels_per_point);
                 start.elapsed()
             };
-            println!("{name}, opened: {:.1?}", step(vec![]));
-            step(vec![]);
-            for (what, letter) in [("nothing typed", None), ("a letter typed", Some("x"))] {
-                let mut took: Vec<_> = (0..40).map(|_| step(letter.map(|l| egui::Event::Text(l.into())).into_iter().collect())).collect();
+            println!("{name}, opened: {:.1?}", step(&mut app, vec![]));
+            step(&mut app, vec![]);
+            let measure = |app: &mut App, what: &str, letter: Option<&str>| {
+                let mut took: Vec<_> =
+                    (0..40).map(|_| step(app, letter.map(|l| egui::Event::Text(l.into())).into_iter().collect())).collect();
                 took.sort();
                 println!("{name}, {what}: {:.1?} at best, {:.1?} in the middle, {:.1?} at worst", took[0], took[20], took[39]);
+            };
+            measure(&mut app, "nothing typed", None);
+            measure(&mut app, "a letter typed", Some("x"));
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            for l in status.lines().filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM")) {
+                println!("{name}, memory {l}");
             }
+            app.find = None;
+            app.open_find(false);
+            app.find.as_mut().unwrap().query = "lighthouse".into();
+            app.find.as_mut().unwrap().focus = false;
+            measure(&mut app, "a letter typed, Find open", Some("x"));
+            app.find = None;
+            ctx.enable_accesskit();
+            step(&mut app, vec![]);
+            measure(&mut app, "nothing typed, with a screen reader", None);
+            measure(&mut app, "a letter typed, with a screen reader", Some("x"));
         }
     }
 }
