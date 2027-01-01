@@ -26,7 +26,12 @@ The short version is the [README](../README.md). Saga is "Notes" in Yggdrasil's 
   and Save as writes it to another file.
 - **Edits not saved to a file are kept too.** If the file was changed by another program in the meantime, a bar says so and asks:
   Keep mine, or Reload. If the file is gone, the bar says that and the text stays as unsaved. Neither side is ever dropped
-  without asking.
+  without asking. Notes looks at its files when its window comes to the front, at F5, and before it writes one: a file changed
+  while I was typing is not written over, by Ctrl+S or by itself, until the bar is answered (or Ctrl+S is pressed again).
+  A note closed just then stays open with that bar, and goes when it is closed again.
+- **The Edit menu** has Undo, Cut, Copy, Paste and Select all with their keys, for the text of the tab in front (in both views too),
+  and Find and Replace. On a formatted page it has only what works there: Undo once there is ink to undo, and Paste picture
+  while the Draw switch is on.
 - **Paste is plain text, always** (below), so Notes doubles as a way to clean text between apps.
 - **Find and replace.** A box at the top right of the text, as VS Code has it. Ctrl+F opens it at the Find field; beside the
   field "1 of 3" (or "No results"), the arrows for the previous and next match (Shift+Enter and Enter in the field, Shift+F3
@@ -83,7 +88,10 @@ too). The mode is kept per tab.
 - When another program changes the file, the tab follows it when Notes comes back to the front, or at F5 (with edits of
   its own here, it asks first: Keep mine or Reload).
 
-    yggdrasil-notes [FILE...]
+    saga [FILE | FILE#HEADING]...
+
+`saga "Coast in May.md#Getting there"` opens the file's page at that heading, as a link to it does (`#getting-there` works as well).
+A file whose own name has a # in it opens as ever.
 
 ## Drawing on pages
 
@@ -174,7 +182,7 @@ the graphics card. A page without either costs none of it.
 
 A pane at the left, as iPad's Notes has it, shown or hidden with the button at the left of the menu bar, View > Sidebar or
 **Ctrl+Shift+L**. Started as the app (the launcher, the dock) Notes opens with the sidebar as I left it (open the first time);
-started with a file (a double-click in Minos, `yggdrasil-notes FILE`) it opens as the plain editor with the sidebar closed.
+started with a file (a double-click in Minos, `saga FILE`) it opens as the plain editor with the sidebar closed.
 
 - **Search** at the top: the listed notes (Pinned, Recent and every note in the Notes folder) by file name or text.
 - **New note**: a real Markdown file at once, in the folder chosen below (else `~/Documents/Notes`, made then if it is not
@@ -239,10 +247,25 @@ An idle window does no work: the text cursor stops blinking ten seconds after th
 wakes it. The tabs are written by one thread that sleeps until there is something to write, and the drawings by another; the
 socket's thread sleeps until another start knocks, and one more until Notes is told to end by a signal.
 
+## Left out on purpose
+
+Saga took over from an older Markdown viewer of mine, which had these. I do not miss them here:
+
+- **Line numbers beside the source.** They are for programs, and a note's lines are wrapped paragraphs. The bar at the bottom says
+  which line and column the cursor is in.
+- **Options to start in the source or at a zoom** (`--source`, `--zoom`). Every tab comes back in the view it was left in, and
+  the text size is kept too. Ctrl+E and Ctrl+plus change them.
+- **Looking at every open file once a second.** Saga does nothing while I do nothing. A file changed by another program is
+  noticed when the window comes to the front, at F5, and before Saga writes that file. A change made while I only look at the
+  window shows at F5.
+
 ## Known limitations
 
+- Text on a formatted page cannot be selected or copied there; the source, or both views, can.
 - Find on a formatted page looks inside each run of text, so a match across a change of style (half of it bold) is not found
   there; the source finds it.
+- Very large files are slow and take much memory: up to about 1 MB typing keeps up with the screen; in a 5 MB file each letter
+  takes 50 to 80 ms and the window over 1.2 GB (the measurements are in [BUILDING.md](BUILDING.md#how-fast-it-types-and-its-memory)).
 - Files over 8 MB, files that are not UTF-8 text and files with NUL bytes are not opened; the status bar says why.
 - A copy offered only as HTML (no plain text with it) pastes nothing. Browsers and office programs always offer both.
 - Side by side: a tab is in one group at a time (no tab shown in both groups at once); the bar of a file changed elsewhere and

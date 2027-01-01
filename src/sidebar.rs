@@ -592,7 +592,9 @@ impl App {
 
     pub(crate) fn side_act(&mut self, a: Side) {
         match a {
-            Side::Open(p) => self.open(&p),
+            Side::Open(p) => {
+                self.open(&p);
+            }
             Side::NewNote => match self.lib.new_note(self.side.folder.as_deref()) {
                 Ok(p) => {
                     self.open(&p);
@@ -734,8 +736,8 @@ impl App {
                     }
                 }
             }
-            let t = &self.s.tabs[i];
-            if t.dirty && t.notice.is_none() {
+            if self.s.tabs[i].dirty && self.s.before_write(i).is_none() {
+                let t = &self.s.tabs[i];
                 match files::save(&path, &t.text, t.crlf, t.bom) {
                     Ok(stamp) => self.s.saved(i, path, stamp),
                     Err(e) => self.say(e),

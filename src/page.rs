@@ -9,7 +9,7 @@
 use crate::find;
 use crate::highlight;
 use crate::ink::Place;
-use crate::md::{Alert, Block, Inline, Item, Style};
+use crate::md::{slug, Alert, Block, Inline, Item, Style};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Label, Layout, Margin, Rect, RichText, Sense,
     Stroke,
@@ -82,6 +82,20 @@ pub fn resolve(dir: Option<&Path>, url: &str) -> Target {
     } else {
         Target::Missing(path.display().to_string())
     }
+}
+
+/// `FILE#heading` as the command line names it: the file, and the heading as its anchor. None when a file has that whole name, or
+/// there is none before the #.
+pub fn file_and_heading(named: &Path) -> Option<(PathBuf, String)> {
+    if named.exists() {
+        return None;
+    }
+    let named = named.to_str()?;
+    // (either may have a # of its own)
+    named.rmatch_indices('#').find_map(|(at, _)| {
+        let (file, heading) = (PathBuf::from(&named[..at]), slug(&named[at + 1..]));
+        (file.is_file() && !heading.is_empty()).then_some((file, heading))
+    })
 }
 
 fn ext(p: &Path) -> String {
@@ -836,6 +850,25 @@ mod tests {
         assert_eq!(resolve(Some(&d), &format!("file://{}/other%20doc.md", d.display())), Target::File(d.join("other doc.md"), None));
         assert!(matches!(resolve(Some(&d), "missing.md"), Target::Missing(_)));
         assert_eq!(percent_decode("a%20b%2"), "a b%2");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_heading_is_told_from_a_file_name_with_a_hash() {
+        let d = std::env::temp_dir().join(format!("notes-heading-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("C#")).unwrap();
+        for name in ["a.md", "b#part.md", "C#/a.md"] {
+            std::fs::write(d.join(name), "# x").unwrap();
+        }
+        let of = |name: &str| file_and_heading(&d.join(name));
+        assert_eq!(of("a.md#what-is-new"), Some((d.join("a.md"), "what-is-new".into())));
+        assert_eq!(of("a.md#What is new?"), Some((d.join("a.md"), "what-is-new".into())), "the heading's own words");
+        assert_eq!(of("C#/a.md#x"), Some((d.join("C#/a.md"), "x".into())));
+        assert_eq!(of("a.md#C# and F#"), Some((d.join("a.md"), "c-and-f".into())), "a # in the heading");
+        for whole in ["a.md", "b#part.md", "C#/a.md", "C#/new.md", "new#part.md", "a.md#"] {
+            assert_eq!(of(whole), None, "{whole}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

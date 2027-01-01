@@ -608,6 +608,16 @@ impl Session {
         }
     }
 
+    /// What is to be said of tab `i`'s file before it is written: another program may have changed or removed it while the window
+    /// stayed in front.
+    pub fn before_write(&mut self, i: usize) -> Option<Notice> {
+        let t = &self.tabs[i];
+        if t.path.as_deref().is_some_and(|p| Stamp::of(p) != t.stamp) {
+            self.check_files();
+        }
+        self.tabs[i].notice
+    }
+
     /// Answers a notice by keeping the tab's text (it stays unsaved; saving overwrites the file).
     pub fn keep_mine(&mut self, i: usize) {
         let t = &mut self.tabs[i];

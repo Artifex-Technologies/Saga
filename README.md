@@ -28,7 +28,9 @@ or a crash, with the cursor where it was.
 - **Paste is plain text, always.** Colors and fonts from a web page stay behind.
 - **Your files stay yours.** Notes are ordinary `.md` and `.txt` files in `~/Documents/Notes` or anywhere else.
 
-It fetches nothing from the web, and it does no work while you do none.
+It fetches nothing from the web, and it does no work while you do none. An idle window takes about 150 MB of memory, of which
+40 to 60 MB are its own ([measured](docs/BUILDING.md#how-fast-it-types-and-its-memory) in a release build drawn without a graphics
+card).
 
 ## What it looks like
 
@@ -56,6 +58,7 @@ It runs on Wayland and X11. What it needs is in [Building](docs/BUILDING.md).
 
 - Notes in `~/Documents/Notes` are written to their files as you type. A file from anywhere else gets your changes with Ctrl+S; until
   then they are kept with the tab.
+- Typing gets slow in files over about 1 MB.
 - Files over 8 MB and files that are not UTF-8 text are not opened.
 - An untitled tab cannot be drawn on until it has a file.
 - Other programs show a note without its drawing.

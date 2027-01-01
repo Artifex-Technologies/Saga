@@ -123,6 +123,17 @@ enum Act {
     Paper(ink::Paper),
     /// Pictures from files onto the page (the file chooser).
     InsertPicture,
+    /// The Edit menu's entries that work on the tab in front as their keys do.
+    Edit(Edit),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edit {
+    Undo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
 }
 
 /// How a tab's page is drawn on: not at all; a page (its ink in its container); or, with the Draw switch on, a note not drawn
@@ -390,10 +401,28 @@ impl App {
         self.note = Some((text.into(), Instant::now()));
     }
 
-    fn open(&mut self, path: &Path) {
+    /// A file this start or another one names: its tab, or for `FILE#heading` its page at that heading.
+    fn open_named(&mut self, named: &Path) {
+        let Some((file, heading)) = page::file_and_heading(named) else {
+            self.open(named);
+            return;
+        };
+        if self.open(&file) && self.has_views(self.s.active) && !mtzy::is_plain(&file) {
+            let i = self.s.active;
+            if !self.s.tabs[i].formatted && !self.s.tabs[i].both {
+                self.s.toggle_formatted(i);
+            }
+            (self.anchor, self.anchor_until) = (Some(heading), None);
+        }
+    }
+
+    /// `path` in a tab, in front; false (and why, in the status bar) when it cannot be opened.
+    fn open(&mut self, path: &Path) -> bool {
         // a note closed while its drawing could not be written: it opens with what is in memory still
         let note = mtzy::is_container(path).then(|| mtzy::note_of(path).ok()).flatten().unwrap_or_else(|| path.to_path_buf());
         let _ = self.keeper.flush(&note);
+        // (a heading still to be scrolled to is of the file opened before)
+        (self.anchor, self.anchor_until) = (None, None);
         let tabs: Vec<u64> = self.s.tabs.iter().map(|t| t.id).collect();
         match self.s.open(path) {
             Ok(()) => {
@@ -404,8 +433,12 @@ impl App {
                 self.focus_editor = true;
                 self.remember(path);
             }
-            Err(e) => self.say(e),
+            Err(e) => {
+                self.say(e);
+                return false;
+            }
         }
+        true
     }
 
     /// A file opened (or saved) here goes first in the sidebar's Recent.
@@ -466,7 +499,7 @@ impl App {
         let handed = std::mem::take(&mut *self.inbox.lock().unwrap());
         for files in handed {
             for f in files {
-                self.open(&f);
+                self.open_named(&f);
             }
             to_front(ctx);
         }
@@ -555,8 +588,15 @@ impl App {
             }
             Act::Close(t) => {
                 self.lift_pens(Some(t));
+                let asks = |app: &App| app.s.tabs.get(t).is_some_and(|t| t.notice == Some(Notice::Changed));
+                let asked = asks(self);
                 self.settle_tab(t);
-                self.s.close(t, now);
+                if !asked && asks(self) {
+                    // (not written, as its file was changed meanwhile: it stays and asks, and closes when told again)
+                    self.s.activate(t);
+                } else {
+                    self.s.close(t, now);
+                }
                 self.focus_editor = true;
             }
             Act::Activate(t) => {
@@ -570,6 +610,8 @@ impl App {
             Act::Reopen => self.focus_editor |= self.s.undo_close(),
             Act::Open => self.pick(ctx, None),
             Act::Save => match self.s.tabs[i].path.clone() {
+                // (changed by another program and not said yet: the tab's bar asks first)
+                Some(_) if self.s.tabs[i].notice != Some(Notice::Changed) && self.s.before_write(i) == Some(Notice::Changed) => {}
                 Some(p) => self.save_to(i, p),
                 None => self.pick(ctx, Some(i)),
             },
@@ -676,6 +718,7 @@ impl App {
                 }
             }
             Act::InsertPicture => self.pick_pictures(ctx),
+            Act::Edit(e) => self.edit(ctx, e, now),
             Act::Sidebar => {
                 self.side.open = !self.side.open;
                 self.side.stale = true;
@@ -707,6 +750,27 @@ impl App {
                 page::open_external(&p.to_string_lossy())
             }
             page::Target::Missing(p) => self.say(format!("Not found: {p}")),
+        }
+    }
+
+    /// An entry of the Edit menu. In the text it is its key, given to the text box in the next frame: the press on the menu took
+    /// the keyboard and the selection from it, and both are put back first. A formatted page has its ink, and room for a picture.
+    fn edit(&mut self, ctx: &egui::Context, e: Edit, now: Instant) {
+        let t = &mut self.s.tabs[self.s.active];
+        let formatted = t.formatted;
+        if !formatted {
+            t.restore_view = true;
+            self.focus_editor = true;
+        }
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+        match e {
+            // (only the window can read the clipboard: it gives what is on it as Ctrl+V does)
+            Edit::Paste => ctx.send_viewport_cmd(ViewportCommand::RequestPaste),
+            Edit::Undo if formatted => self.act(ctx, Act::InkUndo(false), now),
+            Edit::Undo => self.held.push(key(Key::Z)),
+            Edit::Cut => self.held.push(egui::Event::Cut),
+            Edit::Copy => self.held.push(egui::Event::Copy),
+            Edit::SelectAll => self.held.push(key(Key::A)),
         }
     }
 
@@ -945,6 +1009,7 @@ impl App {
         let back = !self.back.is_empty();
         let side_open = self.side.open;
         let (can_draw, drawing, finger) = (self.can_draw(active), self.lib.data.draw, self.lib.data.finger);
+        let ink_undo = t.sheet.as_ref().is_some_and(|s| s.can_undo());
         egui::Panel::top("menus").frame(Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(6, 3))).show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 if sidebar::toggle_button(ui, pal, side_open).clicked() {
@@ -963,6 +1028,23 @@ impl App {
                     item(ui, acts, "Close window", "Ctrl+Shift+W", Act::CloseWindow);
                 });
                 ui.menu_button("Edit", |ui| {
+                    // a formatted page shows only what works there: its text is not edited, and cannot be selected
+                    let (undo, picture) = (!formatted || ink_undo, formatted && can_draw && drawing);
+                    if undo {
+                        item(ui, acts, "Undo", "Ctrl+Z", Act::Edit(Edit::Undo));
+                    }
+                    if picture {
+                        item(ui, acts, "Paste picture", "Ctrl+V", Act::Edit(Edit::Paste));
+                    }
+                    if !formatted {
+                        item(ui, acts, "Cut", "Ctrl+X", Act::Edit(Edit::Cut));
+                        item(ui, acts, "Copy", "Ctrl+C", Act::Edit(Edit::Copy));
+                        item(ui, acts, "Paste", "Ctrl+V", Act::Edit(Edit::Paste));
+                        item(ui, acts, "Select all", "Ctrl+A", Act::Edit(Edit::SelectAll));
+                    }
+                    if undo || picture {
+                        ui.separator();
+                    }
                     item(ui, acts, "Find", "Ctrl+F", Act::Find);
                     item(ui, acts, "Find next", "F3", Act::FindStep(true));
                     item(ui, acts, "Find previous", "Shift+F3", Act::FindStep(false));
@@ -1398,7 +1480,8 @@ impl App {
             state.cursor.set_char_range(Some(range));
             TextEdit::store_state(&ctx, id, state);
         }
-        if front && std::mem::take(&mut self.focus_editor) {
+        let focus = front && std::mem::take(&mut self.focus_editor);
+        if focus {
             ctx.memory_mut(|m| m.request_focus(id));
         }
         let mut changed = false;
@@ -1451,6 +1534,11 @@ impl App {
             drawn.offset = offset.y;
             scroll = [offset.x, offset.y];
         });
+        if focus && ctx.memory(|m| m.focused()) != Some(id) {
+            // (the click on a menu or a button that asked for it took the keyboard and the selection away: again, in the next frame)
+            ctx.memory_mut(|m| m.request_focus(id));
+            self.s.tabs[i].restore_view |= restore;
+        }
         if front {
             self.text_rect = shown.response.rect;
         }
@@ -1899,12 +1987,13 @@ impl App {
                     ui.separator();
                     for (c, name) in canvas::PALETTE {
                         let (rect, r) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-                        let fill = c.resolve(pal.text);
+                        let (fill, chosen) = (c.resolve(pal.text), tools.colour == c);
                         ui.painter().circle(rect.center(), 8.0, fill, egui::Stroke::new(1.0, pal.border));
-                        if tools.colour == c {
+                        if chosen {
                             ui.painter().circle_stroke(rect.center(), 10.5, egui::Stroke::new(2.0, pal.accent));
                         }
-                        if r.on_hover_text(name).accessible_name(format!("Colour: {name}")).clicked() {
+                        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, format!("Colour: {name}")));
+                        if r.on_hover_text(name).clicked() {
                             tools.colour = c;
                         }
                     }
@@ -2185,9 +2274,16 @@ fn layout(text: &str, font: &FontId, pal: &Palette, width: f32, hits: &[find::Ma
     job
 }
 
-/// The line and column (from 1) of character `at`.
+/// The line and column (from 1) of character `at`. (Asked for in every frame, so it goes through the bytes, several times as fast
+/// in a large file as letter by letter.)
 fn line_col(text: &str, at: usize) -> (usize, usize) {
-    text.chars().take(at).fold((1, 1), |(l, c), ch| if ch == '\n' { (l + 1, 1) } else { (l, c + 1) })
+    let mut rest = text.chars();
+    if at > 0 {
+        rest.nth(at - 1);
+    }
+    let before = &text[..text.len() - rest.as_str().len()];
+    let line = before.rfind('\n').map_or(0, |n| n + 1);
+    (before.bytes().filter(|b| *b == b'\n').count() + 1, before[line..].chars().count() + 1)
 }
 
 /// 12345 as "12,345".
@@ -2278,7 +2374,7 @@ fn main() -> ExitCode {
             app.pen = pen::Pen::of(cc);
             app.listen(&cc.egui_ctx);
             for f in &files {
-                app.open(f);
+                app.open_named(f);
             }
             Ok(Box::new(app))
         }),
@@ -2791,6 +2887,207 @@ mod tests {
 
     fn names(out: &egui::FullOutput) -> HashSet<String> {
         controls(out).into_iter().filter_map(|(_, l)| l).collect()
+    }
+
+    /// The Edit menu opened with the mouse, and what is in it.
+    fn open_edit_menu(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
+        let at = place_of(&frame(ctx, app, vec![]), "Edit");
+        input_frame(ctx, app, vec![egui::Event::PointerMoved(at)]);
+        input_frame(ctx, app, vec![press(at, egui::PointerButton::Primary, true)]);
+        input_frame(ctx, app, vec![press(at, egui::PointerButton::Primary, false)]);
+        input_frame(ctx, app, vec![])
+    }
+
+    /// The Edit menu's `entry` clicked, and the frame after it: what was copied, and whether the window was asked to paste.
+    fn from_edit_menu(ctx: &egui::Context, app: &mut App, entry: &str) -> (Option<String>, bool) {
+        let at = place_of(&open_edit_menu(ctx, app), entry);
+        let (mut copied, mut paste) = (None, false);
+        for events in [
+            vec![egui::Event::PointerMoved(at), press(at, egui::PointerButton::Primary, true)],
+            vec![press(at, egui::PointerButton::Primary, false)],
+            vec![],
+            vec![],
+        ] {
+            let out = input_frame(ctx, app, events);
+            for c in out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(t) = c {
+                    copied = Some(t);
+                }
+            }
+            paste |= out.viewport_output.values().any(|v| v.commands.contains(&ViewportCommand::RequestPaste));
+        }
+        assert!(!egui::Popup::is_any_open(ctx), "{entry} closes the menu");
+        (copied, paste)
+    }
+
+    /// Undo, Cut, Copy, Paste and Select all in the Edit menu, named with their keys, do in the text of the tab in front what the
+    /// keys do, though the click on the menu took the keyboard and the selection from it.
+    #[test]
+    fn the_edit_menu_works_on_the_text_in_front() {
+        let d = Scratch::new("edit-menu");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::apply(&ctx, true, None);
+        let mut app = three_tabs(&d, &ctx);
+        app.act(&ctx, Act::Activate(1), Instant::now());
+        frame(&ctx, &mut app, vec![]);
+        let have = names(&open_edit_menu(&ctx, &mut app));
+        for want in ["Undo Ctrl+Z", "Cut Ctrl+X", "Copy Ctrl+C", "Paste Ctrl+V", "Select all Ctrl+A"] {
+            assert!(have.contains(want), "{want} missing from {have:?}");
+        }
+        input_frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        let texts = |app: &App| app.s.tabs.iter().map(|t| t.text.clone()).collect::<Vec<_>>();
+
+        from_edit_menu(&ctx, &mut app, "Select all");
+        assert_eq!(app.s.tabs[1].cursor.iter().max(), Some(&3), "all of it is selected");
+        assert_eq!(app.s.tabs[1].cursor.iter().min(), Some(&0));
+        assert_eq!(from_edit_menu(&ctx, &mut app, "Copy").0.as_deref(), Some("two"));
+        assert_eq!(texts(&app), ["one", "two", "three"]);
+        assert_eq!(from_edit_menu(&ctx, &mut app, "Cut").0.as_deref(), Some("two"));
+        assert_eq!(texts(&app), ["one", "", "three"]);
+        from_edit_menu(&ctx, &mut app, "Undo");
+        assert_eq!(texts(&app), ["one", "two", "three"]);
+
+        // the window reads the clipboard and hands over what is on it, which goes where the cursor is
+        from_edit_menu(&ctx, &mut app, "Select all");
+        assert!(from_edit_menu(&ctx, &mut app, "Paste").1, "the window is asked for the clipboard");
+        input_frame(&ctx, &mut app, vec![egui::Event::Paste("2\r\n".into())]);
+        assert_eq!(texts(&app), ["one", "2\n", "three"]);
+    }
+
+    /// On a formatted page the Edit menu has only what works there: nothing of the text's, Paste picture while the Draw switch is
+    /// on, and Undo once there is ink to undo.
+    #[test]
+    fn the_edit_menu_on_a_page_has_only_what_works_there() {
+        let d = Scratch::new("edit-menu-page");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::apply(&ctx, true, None);
+        let note = d.0.join("plan.md");
+        std::fs::write(&note, "lighthouse\n").unwrap();
+        let mut s = Session::restore(d.store().load());
+        s.open(&note).unwrap();
+        let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+        frame(&ctx, &mut app, vec![]);
+        let have = |out: &egui::FullOutput| {
+            let all = names(out);
+            ["Undo", "Cut", "Copy", "Paste", "Select all"]
+                .into_iter()
+                .filter(|w| all.iter().any(|n| n.starts_with(w) && n.contains("Ctrl+")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(have(&open_edit_menu(&ctx, &mut app)), [""; 0]);
+        input_frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+
+        app.act(&ctx, Act::Draw, Instant::now());
+        frame(&ctx, &mut app, vec![]);
+        let out = open_edit_menu(&ctx, &mut app);
+        assert!(names(&out).contains("Paste picture Ctrl+V") && !have(&out).contains(&"Undo"), "{:?}", names(&out));
+        input_frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        let from = app.text_rect.center();
+        for e in [
+            egui::Event::PointerMoved(from),
+            press(from, egui::PointerButton::Primary, true),
+            egui::Event::PointerMoved(from + vec2(60.0, 0.0)),
+            press(from + vec2(60.0, 0.0), egui::PointerButton::Primary, false),
+        ] {
+            input_frame(&ctx, &mut app, vec![e]);
+        }
+        let strokes = |app: &App| app.s.tabs[0].sheet.as_ref().map_or(0, |s| s.ink.strokes.len());
+        assert_eq!(strokes(&app), 1);
+        // in both views Undo is the text's, though the page beside it has ink
+        app.act(&ctx, Act::ToggleBoth, Instant::now());
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![egui::Event::Text("x".into())]);
+        assert_eq!(app.s.tabs[0].text.len(), "xlighthouse\n".len());
+        from_edit_menu(&ctx, &mut app, "Undo");
+        assert_eq!((app.s.tabs[0].text.as_str(), strokes(&app)), ("lighthouse\n", 1));
+        app.act(&ctx, Act::ToggleView, Instant::now());
+        from_edit_menu(&ctx, &mut app, "Undo");
+        assert_eq!(strokes(&app), 0, "Undo takes the stroke back");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "lighthouse\n");
+    }
+
+    /// `FILE#heading`, handed over by another start: the file's page in front, at that heading, also when its tab showed the text.
+    #[test]
+    fn a_file_named_with_a_heading_opens_at_it() {
+        let d = Scratch::new("file-heading");
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, true, None);
+        let note = d.0.join("trip.md");
+        std::fs::write(&note, format!("# Trip\n\n{}## The way back\n\n{}", "Walk.\n\n".repeat(80), "Sleep.\n\n".repeat(80))).unwrap();
+        let mut s = Session::restore(d.store().load());
+        s.open(&note).unwrap();
+        s.toggle_formatted(0);
+        s.new_tab();
+        let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+        frame(&ctx, &mut app, vec![]);
+        app.inbox.lock().unwrap().push(vec![d.0.join("trip.md#The way back")]);
+        app.intake(&ctx);
+        assert_eq!((app.s.tabs.len(), app.s.active, app.s.tabs[0].formatted), (2, 0, true));
+        let mut shown = page::Out::default();
+        for _ in 0..40 {
+            let mut out = ctx.run_ui(Default::default(), |ui| shown = app.page_view(ui, &theme::palette_for(true, None), 0, None, true));
+            out.textures_delta.clear();
+        }
+        // (the 81st of the page's blocks, after the title and its eighty paragraphs)
+        assert!(shown.offset > 500.0 && (shown.tops[81] - shown.offset).abs() < 10.0, "{} {}", shown.tops[81], shown.offset);
+        // another file opened after it is not searched for that heading
+        std::fs::write(d.0.join("other.md"), "# Other\n").unwrap();
+        app.open_named(&d.0.join("trip.md#The way back"));
+        app.open_named(&d.0.join("other.md"));
+        assert_eq!(app.anchor, None);
+        // a file that is not there has no heading to go to: it is a new file's whole name, as it always was
+        app.open_named(&d.0.join("new.md#x"));
+        assert_eq!((app.s.tabs[app.s.active].path.as_deref(), &app.anchor), (Some(d.0.join("new.md#x").as_path()), &None));
+    }
+
+    /// Another program writes a file while the window stays in front: neither the beat that keeps the notes nor the first Ctrl+S
+    /// writes over it, and the tab asks. What was typed stays in the tab.
+    #[test]
+    fn a_file_changed_meanwhile_is_not_written_over_before_the_answer() {
+        let d = Scratch::new("changed-meanwhile");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+        let root = app.lib.root.clone();
+        std::fs::create_dir_all(&root).unwrap();
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        let (note, outside) = (root.join("list.md"), d.0.join("todo.txt"));
+        for p in [&note, &outside] {
+            std::fs::write(p, "milk\n").unwrap();
+            app.open(p);
+            let i = app.s.active;
+            frame(&ctx, &mut app, vec![]);
+            app.s.set_text(i, "milk, flour\n".into());
+            std::fs::write(p, "milk, eggs, from elsewhere\n").unwrap();
+            app.keep_notes(false, None);
+            if p == &outside {
+                app.act(&ctx, Act::Save, Instant::now());
+            }
+            assert_eq!((read(p).as_str(), app.s.tabs[i].notice), ("milk, eggs, from elsewhere\n", Some(Notice::Changed)));
+            assert_eq!(app.s.tabs[i].text, "milk, flour\n");
+            app.act(&ctx, Act::KeepMine, Instant::now());
+            app.act(&ctx, Act::Save, Instant::now());
+            assert_eq!(read(p), "milk, flour\n", "after the answer");
+        }
+
+        // gone, which the tab said, and there again with another text before Ctrl+S
+        let i = app.s.active;
+        std::fs::remove_file(&outside).unwrap();
+        app.s.check_files();
+        assert_eq!(app.s.tabs[i].notice, Some(Notice::Missing));
+        std::fs::write(&outside, "made anew\n").unwrap();
+        app.act(&ctx, Act::Save, Instant::now());
+        assert_eq!((read(&outside).as_str(), app.s.tabs[i].notice), ("made anew\n", Some(Notice::Changed)));
+
+        // the note closed before that was said: its tab stays, in front, and asks; closed again, it goes
+        app.s.set_text(0, "milk, flour, salt\n".into());
+        std::fs::write(&note, "from elsewhere\n").unwrap();
+        app.act(&ctx, Act::Close(0), Instant::now());
+        assert_eq!((app.s.tabs.len(), app.s.active, app.s.tabs[0].notice), (2, 0, Some(Notice::Changed)));
+        app.act(&ctx, Act::Close(0), Instant::now());
+        assert_eq!((app.s.tabs.len(), read(&note).as_str()), (1, "from elsewhere\n"));
+        assert!(app.s.undo_close() && app.s.tabs[0].text == "milk, flour, salt\n", "Undo has the text");
     }
 
     /// Notes with three untitled tabs ("one", "two", "three"), the first in front.
@@ -3618,6 +3915,10 @@ mod tests {
         ] {
             assert!(n.contains(want), "{want} missing from {n:?}");
         }
+        // a reader is told which colour is the chosen one
+        let update = out.platform_output.accesskit_update.as_ref().unwrap();
+        let ink = update.nodes.iter().find(|(_, n)| n.label() == Some("Colour: Ink")).unwrap();
+        assert_eq!(ink.1.toggled(), Some(egui::accesskit::Toggled::True));
         for not in ["Undo", "Grid", "Whole strokes"] {
             assert!(!n.contains(not), "{not} shows before it applies");
         }
@@ -4243,6 +4544,38 @@ mod tests {
             assert!(ended, "{how}, {signal}: {status:?}");
             let note = d.0.join("Notes/s.md");
             assert_eq!(mtzy::read(&note.with_extension("mtzy"), &note).unwrap().ink.strokes.len(), kept, "{how}, {signal}");
+        }
+    }
+
+    /// How long the window takes for a letter typed in the middle of a large file, from the key to the triangles for the graphics
+    /// card (docs/BUILDING.md says how it is run). A measurement that only prints: it is no part of `cargo test`.
+    #[test]
+    #[ignore = "a measurement: cargo test --release -- --ignored --nocapture typing_in_a_large_file"]
+    fn typing_in_a_large_file() {
+        for (size, name) in [(1_000_000, "1 MB"), (5_000_000, "5 MB")] {
+            let d = Scratch::new("typing");
+            let ctx = egui::Context::default();
+            // (no two lines alike: egui lays out a line it has already only once)
+            let line = |n| format!("Day {n}: the early train, then the path along the cliffs as far as the lighthouse.\n");
+            let text: String = (0..size / line(10_000).len()).map(line).collect();
+            let mut s = Session::restore(d.store().load());
+            s.set_text(0, text);
+            s.tabs[0].cursor = [size / 2; 2];
+            s.tabs[0].restore_view = true;
+            let mut app = App::new(&ctx, d.store(), s, notes_lib(&d), None);
+            let mut step = |events: Vec<egui::Event>| {
+                let start = Instant::now();
+                let out = frame(&ctx, &mut app, events);
+                ctx.tessellate(out.shapes, out.pixels_per_point);
+                start.elapsed()
+            };
+            println!("{name}, opened: {:.1?}", step(vec![]));
+            step(vec![]);
+            for (what, letter) in [("nothing typed", None), ("a letter typed", Some("x"))] {
+                let mut took: Vec<_> = (0..40).map(|_| step(letter.map(|l| egui::Event::Text(l.into())).into_iter().collect())).collect();
+                took.sort();
+                println!("{name}, {what}: {:.1?} at best, {:.1?} in the middle, {:.1?} at worst", took[0], took[20], took[39]);
+            }
         }
     }
 }
