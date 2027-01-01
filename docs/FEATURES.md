@@ -30,8 +30,8 @@ The short version is the [README](../README.md). Saga is "Notes" in Yggdrasil's 
   while I was typing is not written over, by Ctrl+S or by itself, until the bar is answered (or Ctrl+S is pressed again).
   A note closed just then stays open with that bar, and goes when it is closed again.
 - **The Edit menu** has Undo, Cut, Copy, Paste and Select all with their keys, for the text of the tab in front (in both views too),
-  and Find and Replace. On a formatted page it has only what works there: Undo once there is ink to undo, and Paste picture
-  while the Draw switch is on.
+  and Find and Replace. On a formatted page it has only what works there: Select all, Copy once something is selected, Undo once
+  there is ink to undo, and, while the Draw switch is on, Paste picture in place of Copy and Select all.
 - **Paste is plain text, always** (below), so Notes doubles as a way to clean text between apps.
 - **Find and replace.** A box at the top right of the text, as VS Code has it. Ctrl+F opens it at the Find field; beside the
   field "1 of 3" (or "No results"), the arrows for the previous and next match (Shift+Enter and Enter in the field, Shift+F3
@@ -60,6 +60,14 @@ italic in the system font (with its real bold and italic faces), lists and task 
 (`> [!NOTE]`), code blocks with a Copy button, footnotes, and pictures from the file's own folder. Every other file (`.txt`,
 logs) opens as plain text. **Ctrl+E**, or the Formatted / Source switch at the right of the menu bar, shows a tab's **source**
 (the text, to edit as any tab) and back; the choice is kept per tab with the rest of the tabs.
+
+**Selecting on the page.** Text on a formatted page is selected by dragging over it with the mouse, through headings,
+paragraphs, lists, tables and code blocks; a double click takes a word, a triple click a paragraph (in a code block a line), and
+Ctrl+A the whole page. Dragged past the top or the bottom, the page scrolls along, and the selection stays when the page is
+scrolled or zoomed. Ctrl+C copies it as plain text in reading order: an empty line between blocks, list items on lines of their
+own with their dash, number or checkbox, table cells with a tab between them, code as it is. A click elsewhere on the page or in
+the text, or Esc, lets it go. A link still opens by a click; a drag from it selects. While the Draw switch is on nothing is
+selected, and a finger scrolls.
 
 **Both views** (the button next to the switch, View > Both views, or **Ctrl+Shift+E**) shows the source on the left and the
 formatted page on the right, in one tab. The page follows the text as I type. The two scroll together: whichever side I scroll
@@ -98,8 +106,8 @@ A file whose own name has a # in it opens as ever.
 ![A note with a vegetable bed drawn on it: a highlighted date, rows of plants and labels with arrows](screenshots/notes-draw.png)
 
 A Markdown or `.txt` tab shown formatted (or as both views) has a **Draw** switch under the menus (View > Draw, or
-**Ctrl+Shift+D**). On, the pen draws on the page; off, it points, scrolls and follows links as before. The switch is kept with
-the sidebar's list. A `.txt` file's formatted view (Ctrl+E) is its text as plain paragraphs on a page, nothing in it read as
+**Ctrl+Shift+D**). On, the pen draws on the page; off, it points, selects text and follows links as the mouse does. The switch is
+kept with the sidebar's list. A `.txt` file's formatted view (Ctrl+E) is its text as plain paragraphs on a page, nothing in it read as
 Markdown; a `.txt` that has a drawing opens on its page.
 
 - **A note becomes a page.** Any Markdown or `.txt` file, in `~/Documents/Notes` or anywhere else, turns into a page at its
@@ -261,7 +269,9 @@ Saga took over from an older Markdown viewer of mine, which had these. I do not 
 
 ## Known limitations
 
-- Text on a formatted page cannot be selected or copied there; the source, or both views, can.
+- On a formatted page pictures, and labels written with the Text tool, are not part of a selection. The keyboard selects the whole
+  page (Ctrl+A) and no part of it; the source does.
+- With the Draw switch off Saga does not read the pen: it is the desktop's pointer, and a drag with it selects as the mouse's does.
 - Find on a formatted page looks inside each run of text, so a match across a change of style (half of it bold) is not found
   there; the source finds it.
 - Very large files are slow and take much memory: up to about 1 MB typing keeps up with the screen; in a 5 MB file each letter

@@ -11,10 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 # Yggdrasil's shared crates (its settings, look and file tags), pinned by commit; moved on when Saga needs a change there
-yggdrasil-conf = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "c2848f4a0828e1ed4962c0df7dab4672271ce60d" }
-yggdrasil-ui = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "c2848f4a0828e1ed4962c0df7dab4672271ce60d" }
+yggdrasil-conf = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "31a0f6c6b3b5e81aefb23c1152caf2b5b664c57d" }
+yggdrasil-ui = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "31a0f6c6b3b5e81aefb23c1152caf2b5b664c57d" }
 # asks Yggdrasil's compositor to bring the window to the front (to_front in main.rs)
-yggdrasil-wm = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "c2848f4a0828e1ed4962c0df7dab4672271ce60d" }
+yggdrasil-wm = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "31a0f6c6b3b5e81aefb23c1152caf2b5b664c57d" }
 # eframe's features as packages/yggdrasil-ui/Cargo.toml lists them (no system_fonts, no winit title bars)
 eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }
 # the index of the tabs kept on disk (cache.rs)
@@ -37,4 +37,4 @@ wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 # a page's container (`Name.mtzy`, mtzy.rs): a zip, deflate in pure Rust (zlib-rs), the same crate and features as the report
 zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # the notes' tags (the user.xdg.tags attribute, the fallback store, colours and names), shared with Minos
-yggdrasil-tags = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "c2848f4a0828e1ed4962c0df7dab4672271ce60d" }
+yggdrasil-tags = { git = "https://github.com/Artifex-Technologies/Yggdrasil", rev = "31a0f6c6b3b5e81aefb23c1152caf2b5b664c57d" }
