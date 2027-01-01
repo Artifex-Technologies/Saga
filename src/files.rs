@@ -19,18 +19,18 @@ pub struct Read {
 /// A text file: UTF-8 without NUL bytes. CR LF line ends and a byte order mark are taken off (and put back by `write`).
 pub fn read(path: &Path) -> Result<Read, String> {
     let name = path.display();
-    let meta = fs::metadata(path).map_err(|e| format!("Cannot open {name}: {e}"))?;
+    let meta = fs::metadata(path).map_err(|e| format!("Couldn't open {name}: {e}"))?;
     if meta.is_dir() {
-        return Err(format!("{name} is a folder"));
+        return Err(format!("Couldn't open {name}: it's a folder"));
     }
     if meta.len() > MAX_BYTES {
-        return Err(format!("{name} is too big for Notes ({} MB)", meta.len() >> 20));
+        return Err(format!("Couldn't open {name}: it's over {} MB", MAX_BYTES >> 20));
     }
     let stamp = Stamp::of(path);
-    let bytes = fs::read(path).map_err(|e| format!("Cannot open {name}: {e}"))?;
+    let bytes = fs::read(path).map_err(|e| format!("Couldn't open {name}: {e}"))?;
     let text = match String::from_utf8(bytes) {
         Ok(t) if !t.contains('\0') => t,
-        _ => return Err(format!("{name} is not plain text (UTF-8)")),
+        _ => return Err(format!("Couldn't open {name}: it isn't plain text (UTF-8)")),
     };
     let (bom, text) = match text.strip_prefix('\u{feff}') {
         Some(rest) => (true, rest.to_string()),
@@ -54,7 +54,7 @@ pub fn read_only(path: &Path) -> bool {
 pub fn save(path: &Path, text: &str, crlf: bool, bom: bool) -> Result<Option<Stamp>, String> {
     if read_only(path) {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        return Err(format!("Not saved: {name} is read-only. Ctrl+Shift+S saves your text as another file"));
+        return Err(format!("Couldn't save {name}: it's read-only. Press Ctrl+Shift+S to save your text to another file."));
     }
     write(path, text, crlf, bom)
 }
@@ -78,7 +78,7 @@ pub fn write(path: &Path, text: &str, crlf: bool, bom: bool) -> Result<Option<St
     let dir = target.parent().unwrap_or(Path::new("/"));
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mode = fs::metadata(&target).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644);
-    let failed = |e: std::io::Error| format!("Not saved: {e}");
+    let failed = |e: std::io::Error| format!("Couldn't save {name}: {e}");
     match cache::stage(dir, &format!(".{name}.notes-{}.tmp", std::process::id()), out.as_bytes(), mode) {
         Ok(tmp) => {
             if target.exists() && yggdrasil_tags::xattr::carry(&target, &tmp).is_err() {
@@ -110,13 +110,14 @@ pub fn suggested_name(title: &str) -> String {
 pub fn choose(save: Option<(&str, Option<&Path>)>) -> Result<Vec<PathBuf>, String> {
     use std::collections::HashMap;
     use zbus::zvariant::{OwnedValue, Value};
-    let conn = zbus::blocking::Connection::session().map_err(|e| format!("No file chooser: {e}"))?;
+    let failed = |e: zbus::Error| format!("Couldn't use the file chooser: {e}");
+    let conn = zbus::blocking::Connection::session().map_err(failed)?;
     let token = format!("yggdrasil_notes_{}", std::process::id());
     let sender = conn.unique_name().map(|n| n.trim_start_matches(':').replace('.', "_")).unwrap_or_default();
     let request = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
-    let proxy = zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", request, "org.freedesktop.portal.Request")
-        .map_err(|e| e.to_string())?;
-    let mut answers = proxy.receive_signal("Response").map_err(|e| e.to_string())?;
+    let proxy =
+        zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", request, "org.freedesktop.portal.Request").map_err(failed)?;
+    let mut answers = proxy.receive_signal("Response").map_err(failed)?;
     let filters: Vec<(&str, Vec<(u32, &str)>)> = vec![
         ("Text and Markdown", vec![(0, "*.txt"), (0, "*.md"), (0, "*.markdown"), (1, "text/plain"), (1, "text/markdown")]),
         ("All files", vec![(0, "*")]),
@@ -145,9 +146,9 @@ pub fn choose(save: Option<(&str, Option<&Path>)>) -> Result<Vec<PathBuf>, Strin
         method,
         &("", title, opts),
     )
-    .map_err(|e| format!("The file chooser could not be opened: {e}"))?;
+    .map_err(failed)?;
     let Some(msg) = answers.next() else { return Ok(vec![]) };
-    let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().map_err(|e| e.to_string())?;
+    let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().map_err(failed)?;
     if code != 0 {
         return Ok(vec![]);
     }
@@ -185,7 +186,7 @@ mod tests {
         assert!(!read_only(&p) && !read_only(&d.0.join("none.md")));
         fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
         let e = save(&p, "other\n", false, false).unwrap_err();
-        assert!(e.starts_with("Not saved: plan.md is read-only."), "{e}");
+        assert!(e.starts_with("Couldn't save plan.md: it's read-only."), "{e}");
         assert_eq!(fs::read_to_string(&p).unwrap(), "kept\n");
         assert_eq!(fs::read_dir(&d.0).unwrap().count(), 1, "no temporary file is left");
         write(&p, "links rewritten\n", false, false).unwrap();
@@ -238,10 +239,10 @@ mod tests {
         let d = Scratch::new("binary");
         let p = d.0.join("x.bin");
         fs::write(&p, [0x66, 0x00, 0x67]).unwrap();
-        assert!(read(&p).err().unwrap().contains("not plain text"));
+        assert!(read(&p).err().unwrap().contains("isn't plain text"));
         fs::write(&p, [0xff, 0xfe, 0x41]).unwrap();
-        assert!(read(&p).err().unwrap().contains("not plain text"));
-        assert!(read(&d.0).err().unwrap().contains("is a folder"));
+        assert!(read(&p).err().unwrap().contains("isn't plain text"));
+        assert!(read(&d.0).err().unwrap().contains("it's a folder"));
     }
 
     #[test]

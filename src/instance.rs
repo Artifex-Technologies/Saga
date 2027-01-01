@@ -78,7 +78,7 @@ pub fn start(cache: &Path, socket: &Path, files: &[PathBuf]) -> io::Result<Start
         }
         tries += 1;
         if tries == 30 {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "another Notes holds the tabs but does not answer"));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "couldn't open Notes: it's already open, but isn't responding"));
         }
         std::thread::sleep(Duration::from_millis(100));
     }

@@ -37,7 +37,7 @@ The short version is the [README](../README.md). Saga is "Notes" in Yggdrasil's 
   field "1 of 3" (or "No results"), the arrows for the previous and next match (Shift+Enter and Enter in the field, Shift+F3
   and F3 anywhere; after the last comes the first again) and × to close it (Esc). The chevron on its left (› closed, ⌄ open)
   shows the Replace row, and Ctrl+H opens the box with it: the Replace field, **Replace** (Enter in that field) and **Replace
-  All** (Ctrl+Alt+Enter). Letters match in either case; there is no Match case switch. Every match is marked in the text, the
+  all** (Ctrl+Alt+Enter). Letters match in either case; there is no Match case switch. Every match is marked in the text, the
   current one in the accent colour. Every button has a name for screen readers and a tooltip with its key, and Tab reaches
   each of them.
 
@@ -91,8 +91,8 @@ too). The mode is kept per tab.
   JSON (keywords, strings, numbers, comments; a scanner of its own, no grammar files); other languages show plain.
 - The page is made again from the text only when the text changes; Ctrl+plus and Ctrl+minus size it with the rest.
 - Find works on the page too: it marks and counts the matches the page shows (a link's address or the Markdown marks are not
-  on the page, so they are not counted). Replace works in the source: on a formatted page Replace and Replace All switch the
-  tab to its source first (Replace All then replaces there at once; Replace shows the match, and the next Replace replaces it).
+  on the page, so they are not counted). Replace works in the source: on a formatted page Replace and Replace all switch the
+  tab to its source first (Replace all then replaces there at once; Replace shows the match, and the next Replace replaces it).
 - When another program changes the file, the tab follows it when Notes comes back to the front, or at F5 (with edits of
   its own here, it asks first: Keep mine or Reload).
 

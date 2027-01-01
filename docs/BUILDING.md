@@ -36,7 +36,7 @@ pins made before the move keep working.
   tab is offered under its title.
 - `find`: matches in either case counted in characters and bytes, Unicode letters (a letter whose capital is two letters
   matches only itself), an empty query finding nothing, overlapping matches counted once from the left, next and previous
-  going round the end, Replace and Replace All, the next match from the cursor, and "3 of 4" / "No results".
+  going round the end, Replace and Replace all, the next match from the cursor, and "3 of 4" / "No results".
 - `large`, the editor of large files: after thousands of random changes its pieces are the text, and its lines the ones a new editor
   finds in it; a line's height as it is reckoned against egui's.
 - The two editors against each other: the same made-up input (keys, clicks, drags, the wheel, the clipboard, the middle button, an
@@ -47,6 +47,8 @@ pins made before the move keep working.
   it comes back where it was after a restart; what is in view stays as the lines above it turn out taller than reckoned; a screen
   reader selects and writes in it, also far from the view; a click with Shift far away, and Ctrl+A with cut, paste and Undo, do the
   same in both editors.
+- What is said in the bars and in the questions fits the window, also the smallest one: a tab's notice keeps its buttons in sight, a
+  long message in the status bar has lines of its own, and a question's main answer is the last one.
 - The find box: Ctrl+F opens it at the field, F3 and Shift+F3 go round the end, Ctrl+H opens the Replace row (Ctrl+F leaves it
   open), Ctrl+Alt+Enter replaces every match, Esc closes it; no control is about case.
 - `md`, `highlight`, `page`: a plain text as its paragraphs, lines kept and nothing read as Markdown; the Markdown tree (headings

@@ -14,7 +14,7 @@
 | Ctrl + H | Find and replace (the box with its Replace row open) |
 | Enter, F3 / Shift + Enter, Shift + F3 | Next match / match before (round the end) |
 | Enter in the Replace field | Replace the current match |
-| Ctrl + Alt + Enter | Replace All |
+| Ctrl + Alt + Enter | Replace all |
 | Esc | Close Find (in the text: leave the text, so Tab moves to the controls) |
 | Ctrl + E | A Markdown tab formatted, or its source (any tab can be switched; a `.txt` shows its paragraphs as a page; from both views, the formatted page) |
 | Ctrl + Shift + E | A Markdown or `.txt` tab as both views: its source on the left, the formatted page on the right, scrolling together (again: the source) |

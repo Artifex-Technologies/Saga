@@ -124,7 +124,7 @@ below it down.
 ## Safety
 
 A reader of this format must never let a container stop its note from opening, and Saga does not: a container that cannot be
-read leaves the note's text to open as it is, says "The drawing in Name.mtzy could not be read (why)", is never written over or
+read leaves the note's text to open as it is, says "The drawing in Name.mtzy can't be read" and why, is never written over or
 removed, and drawing on that note is off until the container is put right or moved away. Saga refuses a container when:
 
 - it is larger than 256 MB on the disk, holds more than 2000 entries, or its entries together unpack to more than 256 MB
@@ -140,7 +140,7 @@ removed, and drawing on that note is off until the container is put right or mov
 What can be read but lies past what a page can sensibly show does not make a container damaged: see Limits.
 
 Unknown entries with safe names are ignored, so a later version 1 writer may add entries. Picture names in `page.json` are plain
-names; a picture the page names but the zip lacks shows as a framed "Picture not found".
+names; a picture the page names but the zip lacks shows as a frame with "Couldn't show NAME".
 
 ## Writing
 

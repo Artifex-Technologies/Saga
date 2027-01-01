@@ -2,7 +2,7 @@
 Type=Application
 Name=Notes
 GenericName=Text Editor
-Comment=Plain text and Markdown in tabs, kept as you type
+Comment=Write notes in plain text or Markdown, and draw on them
 Exec=saga %F
 Icon=accessories-text-editor
 Terminal=false

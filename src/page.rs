@@ -697,12 +697,12 @@ fn picture(ui: &mut egui::Ui, c: &mut Page, url: &str, alt: &str, link: Option<&
             if web {
                 let r = text(ui, c, Label::new(rt.underline()).sense(Sense::click()), false)
                     .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(format!("A picture on the web (not loaded): {url}"));
+                    .on_hover_text(format!("Pictures on the web aren't loaded: {url}"));
                 if r.clicked() {
                     *c.clicked = Some(link.unwrap_or(url).to_string());
                 }
             } else {
-                text(ui, c, Label::new(rt), false).on_hover_text(format!("Picture not found: {url}"));
+                text(ui, c, Label::new(rt), false).on_hover_text(format!("Couldn't find {url}"));
             }
         }
     }

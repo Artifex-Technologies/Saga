@@ -150,7 +150,7 @@ impl Shared {
     fn write(&self, page: &mut Page) -> Result<(), Refused> {
         // (whatever is wrong with one page, the others are still written)
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.write)(page)));
-        done.unwrap_or_else(|_| Err(Refused::Failed("it could not be packed".into())))
+        done.unwrap_or_else(|_| Err(Refused::Failed("it couldn't be packed".into())))
     }
 
     fn done(&self, q: &mut Queue, mut w: Waiting, done: Result<(), Refused>) {
@@ -173,7 +173,7 @@ impl Shared {
                 }
                 let newer = q.waiting.iter().any(|o| o.page.note == note);
                 if q.ending {
-                    eprintln!("yggdrasil-notes: the drawing of {} could not be kept: {why}", note.display());
+                    eprintln!("yggdrasil-notes: couldn't save the drawing of {}: {why}", note.display());
                 } else if !newer {
                     let again = (self.beat.again * 2u32.saturating_pow(w.failed.min(16))).min(AGAIN_AT_LEAST);
                     (w.failed, w.why, w.hurry, w.due) = (w.failed + 1, why.clone(), false, Instant::now() + again);

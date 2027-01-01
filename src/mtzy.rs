@@ -156,7 +156,7 @@ pub fn note_of(container: &Path) -> Result<PathBuf, String> {
         .filter(|p| p.is_file() && stem_of(p) == stem && drawable(p) && !is_container(p))
         .collect();
     found.sort_by_key(|p| (!page::is_markdown(p), p.clone()));
-    found.into_iter().next().ok_or_else(|| format!("No note beside {} to open", name_of(container)))
+    found.into_iter().next().ok_or_else(|| format!("Couldn't find the note for {}", name_of(container)))
 }
 
 // ---------------------------------------------------------------- reading
@@ -174,40 +174,40 @@ fn safe_entry(name: &str) -> bool {
 fn open(path: &Path) -> Result<ZipArchive<fs::File>, String> {
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
-        return Err("it is not a file".into());
+        return Err("it isn't a file".into());
     }
     if meta.len() > MAX_FILE {
-        return Err(format!("it is too big ({} MB)", meta.len() >> 20));
+        return Err(format!("it's too big ({} MB)", meta.len() >> 20));
     }
     let f = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut z = ZipArchive::new(f).map_err(|e| format!("it is not a whole zip ({e})"))?;
+    let mut z = ZipArchive::new(f).map_err(|e| format!("it isn't a complete zip file ({e})"))?;
     if z.len() > MAX_ENTRIES {
-        return Err(format!("it holds too many files ({})", z.len()));
+        return Err(format!("it has too many files in it ({})", z.len()));
     }
     let mut total = 0u64;
     for i in 0..z.len() {
         let e = z.by_index_raw(i).map_err(|e| e.to_string())?;
-        let name = std::str::from_utf8(e.name_raw()).map_err(|_| "a name in it is not UTF-8".to_string())?;
+        let name = std::str::from_utf8(e.name_raw()).map_err(|_| "a name in it isn't UTF-8".to_string())?;
         if !safe_entry(name) {
             return Err(format!("a name in it points outside it ({name})"));
         }
         if e.encrypted() {
-            return Err("it is encrypted".into());
+            return Err("it's encrypted".into());
         }
         total = total.saturating_add(e.size());
         if total > MAX_TOTAL {
-            return Err("it unpacks to too much".into());
+            return Err("it's too big when unpacked".into());
         }
     }
     {
         let mut first = z.by_index(0).map_err(|e| e.to_string())?;
         if first.name_raw() != b"mimetype" || first.compression() != CompressionMethod::Stored {
-            return Err("it is not a .mtzy (no mimetype first)".into());
+            return Err("it isn't a .mtzy file (no mimetype first)".into());
         }
         let mut m = String::new();
         first.by_ref().take(256).read_to_string(&mut m).map_err(|e| e.to_string())?;
         if m != MIMETYPE {
-            return Err("it is not a .mtzy (another mimetype)".into());
+            return Err("it isn't a .mtzy file (another mimetype)".into());
         }
     }
     Ok(z)
@@ -227,19 +227,19 @@ fn entry(z: &mut ZipArchive<fs::File>, name: &str, cap: u64) -> Result<Option<Ve
     let mut out = Vec::with_capacity(limit as usize);
     f.by_ref().take(limit + 1).read_to_end(&mut out).map_err(|e| format!("{name}: {e}"))?;
     if out.len() as u64 != f.size() {
-        return Err(format!("{name} is not the size it says"));
+        return Err(format!("{name} isn't the size it says"));
     }
     Ok(Some(out))
 }
 
 fn read_manifest(z: &mut ZipArchive<fs::File>) -> Result<Manifest, String> {
     let bytes = entry(z, "manifest.json", MAX_MANIFEST)?.ok_or("it has no manifest")?;
-    let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| format!("its manifest cannot be read ({e})"))?;
-    if m.format != FORMAT {
-        return Err("it is not a .mtzy (another format)".into());
+    let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| format!("its manifest can't be read ({e})"))?;
+    if m.format != FORMAT || m.version == 0 {
+        return Err("it isn't a .mtzy file (another format)".into());
     }
-    if m.version > VERSION || m.version == 0 {
-        return Err(format!("it was made by a newer Notes (version {})", m.version));
+    if m.version > VERSION {
+        return Err(format!("it was made with a newer version of Notes (format {})", m.version));
     }
     if !ink::safe_name(&m.text) {
         return Err("its manifest names no file".into());
@@ -257,8 +257,8 @@ pub fn read(path: &Path, note: &Path) -> Result<Sheet, String> {
     let mut z = open(path)?;
     read_manifest(&mut z)?;
     let json = entry(&mut z, "page.json", MAX_PAGE)?.ok_or("it has no page")?;
-    let json = String::from_utf8(json).map_err(|_| "its page is not UTF-8".to_string())?;
-    let mut sheet = Sheet::from_json(&json, is_plain(note)).ok_or("its page cannot be read")?;
+    let json = String::from_utf8(json).map_err(|_| "its page isn't UTF-8".to_string())?;
+    let mut sheet = Sheet::from_json(&json, is_plain(note)).ok_or("its page can't be read")?;
     let names: Vec<String> = sheet.ink.pictures.iter().map(|p| p.file.clone()).collect();
     for name in names {
         if sheet.files.contains_key(&name) {
@@ -357,7 +357,7 @@ pub enum Refused {
 
 /// What a person is told of a container that cannot be read.
 pub fn unreadable(container: &Path, why: &str) -> String {
-    format!("The drawing in {} could not be read ({why}); it is left as it is, and this note is not drawn on", name_of(container))
+    format!("The drawing in {} can't be read: {why}. You can't draw on this note, and the file won't be changed.", name_of(container))
 }
 
 /// The page of `note` in its container beside it: made at the first drawing, written again as it is drawn, and removed once
@@ -571,6 +571,12 @@ pub mod tests {
                 assert!(matches!(find(&note), Found::Damaged { shared: false, .. }), "{why}");
             }
             assert_eq!(fs::read(&path).unwrap(), bytes, "{why}: untouched");
+        }
+        // only one that is newer is said to be
+        for (v, newer) in [(0, false), (2, true)] {
+            let m = manifest_v(v);
+            fs::write(short_of(&note), zip_of(&[("mimetype", MIMETYPE.as_bytes(), true), ("manifest.json", m.as_bytes(), false)])).unwrap();
+            assert_eq!(manifest(&short_of(&note)).unwrap_err().contains("newer"), newer, "{v}");
         }
         // too many entries
         let many: Vec<String> = (0..=MAX_ENTRIES).map(|i| format!("pictures/{i}.png")).collect();

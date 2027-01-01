@@ -67,6 +67,8 @@ const WRITE_AT_LEAST: Duration = Duration::from_secs(2);
 const CLOSES_WITHIN: Duration = Duration::from_secs(5);
 /// How long a message (Saved, a file that could not be opened) stays in the status bar.
 const NOTE_FOR: Duration = Duration::from_secs(4);
+/// The most that the zoom, the wrap, the line ends and the encoding take at the right of the status bar.
+const STATUS_RIGHT: f32 = 290.0;
 /// The window is resized by its edge, this wide (yggdrasil-ui's chrome).
 const FRAME_EDGE: f32 = 6.0;
 /// A picture larger than this is not put on a page (it would be copied into the page's container).
@@ -466,7 +468,7 @@ impl App {
     fn remember(&mut self, path: &Path) {
         if path.is_file() {
             if let Err(e) = self.lib.opened(path, sidebar::now_secs()) {
-                self.say(format!("The sidebar's list could not be kept: {e}"));
+                self.say(format!("Couldn't save the sidebar's lists: {e}"));
             }
             self.side.stale = true;
         }
@@ -670,7 +672,7 @@ impl App {
             Act::ReplaceOne | Act::ReplaceAll if self.s.tabs[i].formatted => {
                 // replacing works in the text: the tab shows it, and Replace all goes ahead there
                 self.act(ctx, Act::ToggleView, now);
-                self.say("Replace works in the text: Ctrl+E shows the page again");
+                self.say("Switched to the source to replace text. Press Ctrl+E to go back to the page.");
                 if a == Act::ReplaceAll {
                     self.replace_all();
                 }
@@ -759,7 +761,7 @@ impl App {
                 self.side.open = !self.side.open;
                 self.side.stale = true;
                 if let Err(e) = self.lib.set_open(self.side.open) {
-                    self.say(format!("The sidebar's list could not be kept: {e}"));
+                    self.say(format!("Couldn't save the sidebar's lists: {e}"));
                 }
             }
         }
@@ -785,7 +787,7 @@ impl App {
                 self.keep_pages(None);
                 page::open_external(&p.to_string_lossy())
             }
-            page::Target::Missing(p) => self.say(format!("Not found: {p}")),
+            page::Target::Missing(p) => self.say(format!("Couldn't find {p}")),
         }
     }
 
@@ -854,7 +856,11 @@ impl App {
         if n > 0 {
             self.s.set_text(i, text);
         }
-        self.say(format!("{n} replaced"));
+        self.say(match n {
+            0 => "Nothing to replace".into(),
+            1 => "Replaced 1 match".into(),
+            n => format!("Replaced {} matches", group(n)),
+        });
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -897,7 +903,7 @@ impl App {
         }
         if let Some(e) = self.saver.failed() {
             self.s.rewrite_all();
-            self.say(format!("The tabs could not be kept on disk: {e}"));
+            self.say(format!("Couldn't save your tabs: {e}"));
         }
         // back in front: files another program changed meanwhile
         let focused = ctx.input(|i| i.focused);
@@ -948,11 +954,8 @@ impl App {
             }
             ctx.request_repaint();
         }
-        let answer = self.dialog(&ctx, &pal);
-        if !answer.is_empty() {
-            for a in answer {
-                self.side_act(a);
-            }
+        if let Some(a) = self.dialog(&ctx, &pal) {
+            self.side_act(a);
             ctx.request_repaint();
         }
         chrome::outline(&ctx, &pal);
@@ -1111,7 +1114,7 @@ impl App {
                         }
                     }
                     let mut f = finger;
-                    if ui.checkbox(&mut f, "Draw with finger").on_hover_text("Off: a finger scrolls and never draws").clicked() {
+                    if ui.checkbox(&mut f, "Draw with finger").on_hover_text("When this is off, your finger only scrolls").clicked() {
                         acts.push(Act::Finger);
                     }
                     let (mut w, mut m) = (wrap, mono);
@@ -1146,7 +1149,7 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             // right to left: Source first
                             let src = ui.add(Button::selectable(!formatted && !both, "Source"));
-                            if src.on_hover_text("The text itself, to read and edit (Ctrl+E switches)").clicked() {
+                            if src.on_hover_text("Edit the text (Ctrl+E)").clicked() {
                                 if both {
                                     acts.push(Act::ToggleBoth);
                                 } else if formatted {
@@ -1154,17 +1157,23 @@ impl App {
                                 }
                             }
                             let page = ui.add(Button::selectable(formatted, "Formatted"));
-                            if page.on_hover_text("The page as it is meant to look (Ctrl+E switches)").clicked() && !formatted {
+                            if page.on_hover_text("See the text with its formatting (Ctrl+E)").clicked() && !formatted {
                                 acts.push(Act::ToggleView);
                             }
                         });
                         // next to the switch: the text and the page side by side
                         let r = ui.add(Button::selectable(both, "Both views"));
-                        if r.on_hover_text("The text and the page side by side, scrolling together (Ctrl+Shift+E)").clicked() {
+                        if r.on_hover_text("See the source and the formatted page side by side (Ctrl+Shift+E)").clicked() {
                             acts.push(Act::ToggleBoth);
                         }
                     }
-                    if back && ui.button("‹ Back").on_hover_text("The tab before the link (Alt+Left)").accessible_name("Back").clicked() {
+                    if back
+                        && ui
+                            .button("‹ Back")
+                            .on_hover_text("Go back to the tab with the link (Alt+Left)")
+                            .accessible_name("Back")
+                            .clicked()
+                    {
                         acts.push(Act::Back);
                     }
                 });
@@ -1177,22 +1186,23 @@ impl App {
         let Some(n) = t.notice else { return };
         let name = t.title();
         egui::Panel::top("notice").frame(Frame::new().fill(pal.hover).inner_margin(Margin::symmetric(14, 7))).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // (where the window is narrow the buttons go below the words)
+            ui.horizontal_wrapped(|ui| {
                 let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                 ui.painter().circle_filled(dot.center(), 4.0, pal.amber);
                 match n {
                     Notice::Changed => {
-                        ui.label(format!("{name} was changed by another program since your edits here."));
-                        if ui.button("Keep mine").on_hover_text("Keep this text; saving writes it over the file").clicked() {
+                        ui.label(format!("Another app changed {name}. Which version do you want to keep?"));
+                        if ui.button("Keep mine").on_hover_text("Keep your text. Saving it replaces the file.").clicked() {
                             acts.push(Act::KeepMine);
                         }
-                        if ui.button("Reload").on_hover_text("Show the file as it is now; the edits here go").clicked() {
+                        if ui.button("Reload").on_hover_text("Show the file as it is now. You'll lose your changes here.").clicked() {
                             acts.push(Act::Reload);
                         }
                     }
                     Notice::Missing => {
-                        ui.label(format!("{name} is no longer there. The text is kept here, and saving writes the file again."));
-                        if ui.button("OK").clicked() {
+                        ui.label(format!("Couldn't find {name}. Your text is still here, and saving it creates the file again."));
+                        if ui.button("Keep my text").clicked() {
                             acts.push(Act::KeepMine);
                         }
                     }
@@ -1216,7 +1226,7 @@ impl App {
 
     /// Find's box, as VS Code has it, at the top right of the text: the chevron that shows or hides the Replace row, the Find
     /// field, "1 of 2" (or "No results"), the previous and next match, and Close; below it the Replace field with Replace and
-    /// Replace All. Every button is named for screen readers, and every one is reached with Tab.
+    /// Replace all. Every button is named for screen readers, and every one is reached with Tab.
     fn find_box(&mut self, ctx: &egui::Context, pal: &Palette, acts: &mut Vec<Act>) {
         let formatted = self.s.tabs[self.s.active].formatted;
         let Some(f) = &mut self.find else { return };
@@ -1233,9 +1243,12 @@ impl App {
             frame.show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                 ui.horizontal(|ui| {
-                    let (glyph, name) =
-                        if f.replace { (Glyph::ChevronDown, "Hide replace") } else { (Glyph::ChevronRight, "Show replace") };
-                    if widgets::icon_button(ui, pal, glyph, name, "Toggle Replace (Ctrl+H)").clicked() {
+                    let (glyph, name, tip) = if f.replace {
+                        (Glyph::ChevronDown, "Hide replace", "Hide replace")
+                    } else {
+                        (Glyph::ChevronRight, "Show replace", "Show replace (Ctrl+H)")
+                    };
+                    if widgets::icon_button(ui, pal, glyph, name, tip).clicked() {
                         f.replace = !f.replace;
                     }
                     let r = ui.add(TextEdit::singleline(&mut f.query).hint_text("Find").desired_width(210.0)).accessible_name("Find");
@@ -1280,7 +1293,7 @@ impl App {
                             if ui.button("Replace").on_hover_text("Replace (Enter)").clicked() {
                                 acts.push(Act::ReplaceOne);
                             }
-                            if ui.button("Replace All").on_hover_text("Replace All (Ctrl+Alt+Enter)").clicked() {
+                            if ui.button("Replace all").on_hover_text("Replace all (Ctrl+Alt+Enter)").clicked() {
                                 acts.push(Act::ReplaceAll);
                             }
                         });
@@ -1296,6 +1309,7 @@ impl App {
         let total = t.text.chars().count();
         let selected = t.cursor[0].abs_diff(t.cursor[1]);
         let small = |s: String| RichText::new(s).size(12.5).color(pal.dim);
+        let mut said = self.note.as_ref().map(|(n, _)| n.clone());
         egui::Panel::bottom("status").frame(Frame::new().fill(pal.strip).inner_margin(Margin::symmetric(14, 4))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(small(format!("Ln {line}, Col {col}")));
@@ -1303,9 +1317,11 @@ impl App {
                 ui.label(small(if selected > 0 {
                     format!("{} of {} characters", group(selected), group(total))
                 } else {
-                    format!("{} characters", group(total))
+                    format!("{} {}", group(total), if total == 1 { "character" } else { "characters" })
                 }));
-                if let Some((n, _)) = &self.note {
+                // (what stands at the right takes this much at most)
+                let wide = |n: &String| ui.painter().layout_no_wrap(n.clone(), FontId::proportional(12.5), pal.text).size().x;
+                if let Some(n) = said.take_if(|n| wide(n) < ui.available_width() - STATUS_RIGHT) {
                     ui.separator();
                     ui.label(RichText::new(n).size(12.5).color(pal.text));
                 }
@@ -1316,9 +1332,13 @@ impl App {
                     ui.separator();
                     ui.label(small(if self.s.wrap { "Word wrap" } else { "No wrap" }.into()));
                     ui.separator();
-                    ui.label(small(format!("{:.0} %", self.s.font_size / DEFAULT_FONT_SIZE * 100.0)));
+                    ui.label(small(format!("{:.0}%", self.s.font_size / DEFAULT_FONT_SIZE * 100.0)));
                 });
             });
+            // a message that has no room beside the rest is below it
+            if let Some(n) = said {
+                ui.add(egui::Label::new(RichText::new(n).size(12.5).color(pal.text)).wrap());
+            }
         });
     }
 
@@ -1820,7 +1840,7 @@ impl App {
 
     fn kept_setting(&mut self, r: std::io::Result<()>) {
         if let Err(e) = r {
-            self.say(format!("The setting could not be kept: {e}"));
+            self.say(format!("Couldn't save the setting: {e}"));
         }
     }
 
@@ -1851,7 +1871,7 @@ impl App {
                 let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
                 match std::fs::metadata(src) {
-                    Ok(m) if m.len() > MAX_PICTURE => Err(format!("it is over {} MB", MAX_PICTURE >> 20)),
+                    Ok(m) if m.len() > MAX_PICTURE => Err(format!("it's over {} MB", MAX_PICTURE >> 20)),
                     _ => std::fs::read(src).map(|b| (stem, ext, b)).map_err(|e| e.to_string()),
                 }
             }
@@ -1873,7 +1893,7 @@ impl App {
         };
         let (stem, ext, bytes) = match read {
             Ok(r) => r,
-            Err(e) => return self.say(format!("The picture could not be put on the page: {e}")),
+            Err(e) => return self.say(format!("Couldn't add the picture: {e}")),
         };
         let id = self.s.tabs[i].id;
         let cv = self.canvases.get(&id);
@@ -1987,8 +2007,10 @@ impl App {
                 }
             }
             match news {
-                keeper::News::Failed(e) | keeper::News::Damaged(e) => self.say(format!("The drawing could not be kept: {e}")),
-                keeper::News::Kept => self.say("The drawing is saved now"),
+                keeper::News::Failed(e) => self.say(format!("Couldn't save the drawing: {e}")),
+                // (`e` is the whole sentence)
+                keeper::News::Damaged(e) => self.say(format!("Couldn't save the drawing. {e}")),
+                keeper::News::Kept => self.say("Drawing saved"),
             }
         }
     }
@@ -2049,7 +2071,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let r = ui.add(Button::selectable(draw, "Draw"));
-                if r.on_hover_text("The pen (or mouse) draws on the page; off, it points and selects text (Ctrl+Shift+D)").clicked() {
+                if r.on_hover_text("Draw on the page with a pen or mouse. Turn this off to select text. (Ctrl+Shift+D)").clicked() {
                     acts.push(Act::Draw);
                 }
                 if !draw {
@@ -2086,7 +2108,7 @@ impl App {
                         if chosen {
                             ui.painter().circle_stroke(rect.center(), 10.5, egui::Stroke::new(2.0, pal.accent));
                         }
-                        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, format!("Colour: {name}")));
+                        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, format!("Color: {name}")));
                         if r.on_hover_text(name).clicked() {
                             tools.colour = c;
                         }
@@ -2097,18 +2119,21 @@ impl App {
                     };
                     let r =
                         egui::widgets::color_picker::color_edit_button_srgba(ui, &mut other, egui::widgets::color_picker::Alpha::Opaque);
-                    if r.on_hover_text("Another colour").accessible_name("Another colour").changed() {
+                    if r.on_hover_text("Another color").accessible_name("Another color").changed() {
                         tools.colour = ink::Colour::Rgba(other.to_srgba_unmultiplied());
                     }
                 }
                 ui.separator();
                 let ruler = tools.ruler.is_some();
-                if ui.add(Button::selectable(ruler, "Ruler")).on_hover_text("A ruler to draw along: drag it, turn it by its knob").clicked()
+                if ui
+                    .add(Button::selectable(ruler, "Ruler"))
+                    .on_hover_text("Draw straight lines along a ruler. Drag it to move it, and drag its knob to turn it.")
+                    .clicked()
                 {
                     tools.ruler =
                         if ruler { None } else { Some(canvas::Ruler { center: middle.unwrap_or(egui::pos2(300.0, 200.0)), angle: 0.0 }) };
                 }
-                if undo && ui.button("Undo").on_hover_text("Undo the last drawing step (Ctrl+Z)").clicked() {
+                if undo && ui.button("Undo").on_hover_text("Undo the last change to the drawing (Ctrl+Z)").clicked() {
                     acts.push(Act::InkUndo(false));
                 }
                 if redo && ui.button("Redo").on_hover_text("Redo (Ctrl+Shift+Z, Ctrl+Y)").clicked() {
@@ -2117,13 +2142,13 @@ impl App {
                 if let Some(now) = paper {
                     ui.separator();
                     for (p, _, name) in ink::Paper::ALL {
-                        if ui.add(Button::selectable(now == p, name)).on_hover_text(format!("{name} paper")).clicked() {
+                        if ui.add(Button::selectable(now == p, name)).on_hover_text(format!("Paper: {name}")).clicked() {
                             acts.push(Act::Paper(p));
                         }
                     }
                 }
                 ui.separator();
-                if ui.button("Picture…").on_hover_text("Put a picture on the page (or drop one on it, or paste one)").clicked() {
+                if ui.button("Picture…").on_hover_text("Add a picture to the page. You can also drop or paste one.").clicked() {
                     acts.push(Act::InsertPicture);
                 }
             });
@@ -2487,8 +2512,12 @@ mod tests {
     }
 
     fn frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
+        frame_in(ctx, app, vec2(1280.0, 800.0), events)
+    }
+
+    fn frame_in(ctx: &egui::Context, app: &mut App, size: egui::Vec2, events: Vec<egui::Event>) -> egui::FullOutput {
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             focused: true,
             events,
             ..Default::default()
@@ -2570,7 +2599,7 @@ mod tests {
             "Hide replace",
             "Replace with",
             "Replace",
-            "Replace All",
+            "Replace all",
             "Undo",
             "Minimize",
         ] {
@@ -2679,6 +2708,7 @@ mod tests {
         app.find.as_mut().unwrap().with = "bird".into();
         frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::CTRL | Modifiers::ALT)]);
         assert_eq!(app.s.tabs[0].text, "bird bird bird dog");
+        assert_eq!(app.note.as_ref().unwrap().0, "Replaced 3 matches");
         frame(&ctx, &mut app, vec![]);
         assert!(app.find.as_ref().unwrap().hits.is_empty());
         frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
@@ -2802,6 +2832,89 @@ mod tests {
         let root = app.lib.root.clone();
         app.side_act(sidebar::Side::Move(work.join("plan.md"), root.clone()));
         assert!(app.side.dialog.is_none() && root.join("plan.md").is_file() && !work.join("plan.md").exists());
+    }
+
+    /// What is said in the bars and in a question is in the window and over nothing else, also in the smallest one. The answer that
+    /// does what the question is about is the last one.
+    #[test]
+    fn notices_messages_and_questions_fit_the_window() {
+        for size in [vec2(420.0, 300.0), vec2(920.0, 640.0)] {
+            let d = Scratch::new("texts-fit");
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            theme::apply(&ctx, true, None);
+            let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+            let file = d.0.join("a list of what to bring.md");
+            std::fs::write(&file, "milk\n").unwrap();
+            app.open(&file);
+            app.side.open = false;
+            let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let texts = |app: &mut App| {
+                let mut out = egui::FullOutput::default();
+                for _ in 0..4 {
+                    out = frame_in(&ctx, app, size, vec![]);
+                }
+                let text = |s: &egui::epaint::ClippedShape| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()), s.clip_rect)),
+                    _ => None,
+                };
+                let all: Vec<_> = out.shapes.iter().filter_map(text).collect();
+                (out, all)
+            };
+
+            app.say("Couldn't save plan.md: it's read-only. Press Ctrl+Shift+S to save your text to another file.");
+            let (_, all) = texts(&mut app);
+            let (_, said, clip) = all.iter().find(|t| t.0.starts_with("Couldn't save plan.md")).unwrap();
+            assert!(clip.contains_rect(*said), "{size}: {said:?} in {clip:?}");
+            let over = all.iter().filter(|t| t.2 == *clip && t.1.intersects(*said)).count();
+            assert_eq!(over, 1, "{size}: nothing else is there");
+
+            for (notice, answers) in [(Notice::Changed, &["Keep mine", "Reload"][..]), (Notice::Missing, &["Keep my text"])] {
+                let i = app.s.active;
+                app.s.tabs[i].notice = Some(notice);
+                let (out, _) = texts(&mut app);
+                for a in answers {
+                    assert!(whole.contains(place_of(&out, a)), "{size}: {a} at {:?}", place_of(&out, a));
+                }
+                app.s.tabs[i].notice = None;
+            }
+
+            let (src, dest) = (d.0.join("a folder with a long name").join("plan.md"), app.lib.root.clone());
+            for (q, last) in [
+                (sidebar::Dialog::Outside { src: src.clone(), dest: dest.clone() }, "Move"),
+                (sidebar::Dialog::Clear, "Clear"),
+                (sidebar::Dialog::NewFolder { parent: dest, name: "Work".into(), focus: true }, "Create"),
+                (sidebar::Dialog::Rename { path: src, name: "plan".into(), focus: true }, "Rename"),
+            ] {
+                app.side.dialog = Some(q);
+                let (out, all) = texts(&mut app);
+                let at = place_of(&out, "Cancel");
+                let (_, done, _) = all.iter().rev().find(|t| t.0 == last).unwrap();
+                assert!(done.left() > at.x && whole.contains_rect(*done), "{size}: {last} at {done:?}, Cancel at {at:?}");
+            }
+        }
+    }
+
+    /// What is typed while a question is open does not go into the note behind it, and Esc still answers it.
+    #[test]
+    fn a_question_has_the_keyboard() {
+        let d = Scratch::new("question-keys");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+        let typed = |t: &str| vec![egui::Event::Text(t.into())];
+        for q in [sidebar::Dialog::Clear, sidebar::Dialog::Outside { src: d.0.join("plan.md"), dest: app.lib.root.clone() }] {
+            app.s.new_tab();
+            app.focus_editor = true;
+            (0..2).for_each(|_| drop(frame(&ctx, &mut app, vec![])));
+            frame(&ctx, &mut app, typed("a"));
+            app.side.dialog = Some(q);
+            (0..3).for_each(|_| drop(frame(&ctx, &mut app, vec![])));
+            frame(&ctx, &mut app, typed("b"));
+            assert_eq!(app.s.tabs[app.s.active].text, "a");
+            frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+            assert!(app.side.dialog.is_none());
+            frame(&ctx, &mut app, vec![]);
+        }
     }
 
     #[test]
@@ -4041,7 +4154,7 @@ mod tests {
         let top = on_page(&app, 0.0, 0.0);
         let out = with_pen(&ctx, &mut app, &[away, end(a + vec2(50.0, -30.0), 0.0)]);
         assert!(on(&out).contains(&"Eraser".into()) && !on(&out).contains(&"Pen".into()), "{:?}", on(&out));
-        assert!(names(&out).contains("Whole strokes") && !names(&out).contains("Colour: Red"));
+        assert!(names(&out).contains("Whole strokes") && !names(&out).contains("Color: Red"));
         assert_eq!(on_page(&app, 0.0, 0.0), top, "the page stays where it was");
         assert_eq!(app.tools.tool, canvas::Tool::Pen, "still the one chosen");
         // part of it, as the Eraser is set
@@ -4211,7 +4324,7 @@ mod tests {
             .flat_map(|u| u.nodes.iter())
             .filter_map(|(_, n)| n.value().or(n.label()).map(str::to_string))
             .collect();
-        assert!(said.contains("other.mtzy could not be read"), "{said}");
+        assert!(said.contains("The drawing in other.mtzy can't be read"), "{said}");
         pen_stroke(&ctx, &mut app, &[egui::pos2(500.0, 300.0), egui::pos2(560.0, 330.0)]);
         app.keep_pages(None);
         assert_eq!(std::fs::read(d.0.join("other.mtzy")).unwrap(), b"PK damaged");
@@ -4242,10 +4355,10 @@ mod tests {
         pen_stroke(&ctx, &mut app, &[a, a + vec2(10.0, 50.0)]);
         app.keep_pages(None);
         assert_eq!(std::fs::read(&drawn).unwrap(), before);
-        assert_eq!(app.note.as_ref().unwrap().0, "The drawing could not be kept: plan.mtzy is read-only");
+        assert_eq!(app.note.as_ref().unwrap().0, "Couldn't save the drawing: plan.mtzy is read-only");
         app.s.set_text(i, "# Plan\n\nOther words.\n".into());
         app.act(&ctx, Act::Save, Instant::now());
-        assert!(app.note.as_ref().unwrap().0.starts_with("Not saved: plan.md is read-only."), "{:?}", app.note);
+        assert!(app.note.as_ref().unwrap().0.starts_with("Couldn't save plan.md: it's read-only."), "{:?}", app.note);
         assert!(app.s.tabs[i].unsaved());
         assert_eq!(std::fs::read_to_string(&md).unwrap(), "# Plan\n\nWords.\n");
     }
@@ -4280,9 +4393,9 @@ mod tests {
             "Text",
             "Thin",
             "Thick",
-            "Colour: Ink",
-            "Colour: Red",
-            "Another colour",
+            "Color: Ink",
+            "Color: Red",
+            "Another color",
             "Ruler",
             "Picture…",
             "Page to draw on",
@@ -4291,7 +4404,7 @@ mod tests {
         }
         // a reader is told which colour is the chosen one
         let update = out.platform_output.accesskit_update.as_ref().unwrap();
-        let ink = update.nodes.iter().find(|(_, n)| n.label() == Some("Colour: Ink")).unwrap();
+        let ink = update.nodes.iter().find(|(_, n)| n.label() == Some("Color: Ink")).unwrap();
         assert_eq!(ink.1.toggled(), Some(egui::accesskit::Toggled::True));
         for not in ["Undo", "Grid", "Whole strokes"] {
             assert!(!n.contains(not), "{not} shows before it applies");
@@ -4368,6 +4481,17 @@ mod tests {
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
         assert!(over_block(&app, 2, 0.0, 0.0).y >= before.y + 19.0, "the text below makes room for it");
+        // chosen with the Lasso it has a frame and four corners in the accent
+        app.tools.tool = canvas::Tool::Lasso;
+        let id = app.s.tabs[0].id;
+        app.canvases.get_mut(&id).unwrap().picture = Some(0);
+        let accent = theme::palette_for(app.dark, app.accent).accent;
+        let out = frame(&ctx, &mut app, vec![]);
+        let rects = |is: &dyn Fn(&egui::epaint::RectShape) -> bool| {
+            out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if is(r))).count()
+        };
+        assert_eq!(rects(&|r| r.stroke == egui::Stroke::new(1.5, accent) && r.rect.size() == vec2(44.0, 24.0)), 1);
+        assert_eq!(rects(&|r| r.fill == accent && r.rect.size() == vec2(8.0, 8.0)), 4);
         app.s.tabs[0].sheet.as_mut().unwrap().ink.pictures[0].place = ink::Place::Right;
         app.s.ink_changed(0);
         frame(&ctx, &mut app, vec![]);
@@ -4734,7 +4858,7 @@ mod tests {
             assert!(!app.s.tabs[0].unsaved());
             std::fs::rename(d.0.join("Else"), d.0.join("away")).unwrap();
             line_down(&ctx, &mut app, 1);
-            frames_until(&ctx, &mut app, "told", |app| app.note.as_ref().is_some_and(|m| m.0.contains("The drawing could not be kept")));
+            frames_until(&ctx, &mut app, "told", |app| app.note.as_ref().is_some_and(|m| m.0.contains("Couldn't save the drawing")));
             assert!(app.s.tabs[0].unsaved());
             assert_eq!(mtzy::read(&d.0.join("away/f.mtzy"), &md).unwrap().ink.strokes.len(), 1, "the old one whole");
             if closed {
