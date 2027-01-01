@@ -2427,7 +2427,7 @@ fn main() -> ExitCode {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    let run = eframe::run_native(
+    let run = yggdrasil_ui::drawing::run(
         APP_NAME,
         options,
         Box::new(move |cc| {
