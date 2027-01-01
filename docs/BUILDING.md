@@ -135,6 +135,12 @@ pins made before the move keep working.
   the eraser); Ctrl+Z and Ctrl+Shift+Z step the ink; with the switch off the pen leaves no mark. The lasso selects a stroke,
   Delete removes it and Ctrl+Z brings it back. A picture put on a page goes into the `.mtzy` (no assets folder), the text below
   makes room for it, and its place is kept; a label typed with the Text tool is kept.
+- The Edit menu, clicked: Undo, Cut, Copy, Paste and Select all are named with their keys and work on the text in front with the
+  selection it had, though the click took the keyboard from it; on a formatted page there is only Paste picture while the Draw
+  switch is on, and Undo once there is ink.
+- `FILE#heading` opens the file's page at that heading, also when its tab showed the source; a file with a # in its name opens as
+  itself. A file another program changed while the window stays in front is not written over, by itself or with Ctrl+S, before
+  the tab has asked; a note closed in that moment stays until it is closed again.
 - The window: every control has a name for screen readers, Tab and Shift+Tab reach every control, and keys that come faster than
   the frames (Ctrl+T and typing) act in the order they came.
 
@@ -154,6 +160,43 @@ window closed, Notes ended by a signal or the compositor killed while the pen dr
 ```
 ../Saga/tests/pen.sh --out /tmp/pen
 ```
+
+`tests/a11y/notes_a11y.sh` reads the window as a screen reader does, over AT-SPI, in the same kind of sandbox. It opens each part by
+a reader's click (the sidebar, a formatted note, the drawing tools, both views, the source, the menus, Find and Replace, a file
+changed by another program, a closed tab's Undo, two tab groups), looks for what belongs there by its name, and for anything
+without a name. Undo, Cut, Paste and Select all are clicked in the Edit menu with a real clipboard. It needs at-spi2-core and
+python-dbus, and Yggdrasil's compositor, so it is run by hand and not by this repository's checks. From an Yggdrasil checkout with
+its compositor built, after `cargo build` here:
+
+```
+../Saga/tests/a11y/notes_a11y.sh --out /tmp/notes-a11y
+```
+
+It leaves the tree and a picture of each part in that folder.
+
+## How fast it types, and its memory
+
+```
+cargo test --release --locked -- --ignored --nocapture typing_in_a_large_file
+```
+
+prints how long a letter typed in the middle of a large file takes, from the key to the triangles for the graphics card (without
+the drawing itself, so no graphics card is needed). On my desktop computer, which was busy with other builds at the time:
+
+| File | Opened | A letter typed (best, middle of 40) | A redraw with nothing typed |
+| --- | --- | --- | --- |
+| 1 MB, 11,000 lines | 0.3 to 0.9 s | 7 to 13 ms, 9 to 15 ms | 2 to 3 ms |
+| 5 MB, 57,000 lines | 1.3 to 3 s | 45 to 77 ms, 48 to 85 ms | 10 to 19 ms |
+
+So up to about 1 MB a letter is there within one frame of a 60 Hz screen (16 ms), and in 5 MB it is not. Three fifths of the time in
+5 MB (45 of 76 ms) is egui's text layout: at each change every line of the whole file is copied, hashed and looked up again, and
+then all lines are put together into one text again (11 to 15 ms of it). The rest is what a redraw takes with nothing typed, and
+egui's copies of the text for Undo. So remembering the lines would not be enough: the editor would have to lay out only the lines
+in view.
+
+Memory of a release build, drawn in software (Mesa's llvmpipe) on the headless compositor: an idle window, with an empty tab or a
+short formatted note, 134 to 160 MB resident, of which 40 to 57 MB are its own and the rest shared libraries and files. It used no
+processor time in ten idle seconds. With a 1 MB file open it is about 360 MB, with a 5 MB file 1.2 to 1.3 GB.
 
 ## The screenshots
 
