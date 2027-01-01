@@ -37,6 +37,16 @@ pins made before the move keep working.
 - `find`: matches in either case counted in characters and bytes, Unicode letters (a letter whose capital is two letters
   matches only itself), an empty query finding nothing, overlapping matches counted once from the left, next and previous
   going round the end, Replace and Replace All, the next match from the cursor, and "3 of 4" / "No results".
+- `large`, the editor of large files: after thousands of random changes its pieces are the text, and its lines the ones a new editor
+  finds in it; a line's height as it is reckoned against egui's.
+- The two editors against each other: the same made-up input (keys, clicks, drags, the wheel, the clipboard, the middle button, an
+  input method's words, Undo and Redo, Find and Replace, both views; 12 rounds of 40 steps, the same at every run) goes to egui's
+  text box and to the editor of large files, and the text, the cursor, the scroll, what is drawn, what is copied and what a screen
+  reader is told are the same. Where I left egui's way on purpose, the test says why.
+- A large file: a text that grows large keeps its cursor and every step of Undo and Redo; a word being composed is finished first;
+  it comes back where it was after a restart; what is in view stays as the lines above it turn out taller than reckoned; a screen
+  reader selects and writes in it, also far from the view; a click with Shift far away, and Ctrl+A with cut, paste and Undo, do the
+  same in both editors.
 - The find box: Ctrl+F opens it at the field, F3 and Shift+F3 go round the end, Ctrl+H opens the Replace row (Ctrl+F leaves it
   open), Ctrl+Alt+Enter replaces every match, Esc closes it; no control is about case.
 - `md`, `highlight`, `page`: a plain text as its paragraphs, lines kept and nothing read as Markdown; the Markdown tree (headings
@@ -189,22 +199,39 @@ cargo test --release --locked -- --ignored --nocapture typing_in_a_large_file
 ```
 
 prints how long a letter typed in the middle of a large file takes, from the key to the triangles for the graphics card (without
-the drawing itself, so no graphics card is needed). On my desktop computer, which was busy with other builds at the time:
+the drawing itself, so no graphics card is needed), and the memory of the test's process. On my desktop computer, over four runs:
 
-| File | Opened | A letter typed (best, middle of 40) | A redraw with nothing typed |
-| --- | --- | --- | --- |
-| 1 MB, 11,000 lines | 0.3 to 0.9 s | 7 to 13 ms, 9 to 15 ms | 2 to 3 ms |
-| 5 MB, 57,000 lines | 1.3 to 3 s | 45 to 77 ms, 48 to 85 ms | 10 to 19 ms |
+| File | Opened | A letter typed (best, middle, worst of 40) | With Find open (middle) | A redraw with nothing typed | Memory |
+| --- | --- | --- | --- | --- | --- |
+| 1 MB, 11,000 lines | 11 to 22 ms | 0.6 to 1.2, 0.7 to 1.5, 2.2 to 4.6 ms | 2 to 4 ms | 0.4 to 0.7 ms | 19 MB |
+| 5 MB, 57,000 lines | 35 to 65 ms | 2.2 to 3.1, 2.6 to 4.4, 3.9 to 7.1 ms | 10 to 11 ms | 1.5 to 2.2 ms | 34 to 37 MB |
+| 5 MB, 2,900 long lines that wrap | 34 to 36 ms | 2.4 to 2.7, 2.7 to 3.7, 5.7 to 7.8 ms | 10 to 12 ms | 1.6 to 1.7 ms | 129 MB |
 
-So up to about 1 MB a letter is there within one frame of a 60 Hz screen (16 ms), and in 5 MB it is not. Three fifths of the time in
-5 MB (45 of 76 ms) is egui's text layout: at each change every line of the whole file is copied, hashed and looked up again, and
-then all lines are put together into one text again (11 to 15 ms of it). The rest is what a redraw takes with nothing typed, and
-egui's copies of the text for Undo. So remembering the lines would not be enough: the editor would have to lay out only the lines
-in view.
+So a letter is there well within one frame of a 60 Hz screen (16 ms). With egui's text box, which had these files before, the 5 MB
+of short lines took 41 ms at best for a letter and 1.2 GB: it lays out every line of the whole text at each change, and keeps some
+200 bytes for each letter.
+
+Two editors share the work. A text under 512 KB is in egui's text box. From 512 KB on it is in the one in `src/large.rs`, which lays
+out the lines in view, half a view around them and the cursor's. I kept both on purpose: egui's is fast enough for a note, nearly
+every note is small, and nothing changes for them. A text that grows past the limit goes over with its cursor and its steps of Undo,
+never while a word is being composed or something is selected, and stays there until the tab is closed.
+
+- There is one text, the tab's. What the editor knows about it (its lines, and a copy in pieces of 8 KB that the steps of Undo
+  share) is made from it after each change by comparing, and is never written back. Only Undo and Redo write, and what they write is a
+  whole earlier text.
+- How tall a line is, where lines wrap, is reckoned from the widths of its letters until the line comes near the view, and is exact
+  from then on. When one above the view turns out taller or shorter, the scroll moves with it, so that what is in view stays.
+- A screen reader is told of the whole text, as egui's text box does it. That is made only while one is running, and takes most of
+  the time then: 11 to 18 ms for a letter in 1 MB, 55 to 58 ms in 5 MB (131 ms before).
+
+What is as slow as it was: a file that is one giant line (it is laid out whole: 0.1 s for a letter in 600 KB, 1 s and some 3 GB in
+5 MB), and the formatted page of a large Markdown file, which is laid out whole (a redraw takes 20 ms in 1 MB and 100 ms in 5 MB, also
+beside the text in both views).
 
 Memory of a release build, drawn in software (Mesa's llvmpipe) on the headless compositor: an idle window, with an empty tab or a
 short formatted note, 134 to 160 MB resident, of which 40 to 57 MB are its own and the rest shared libraries and files. It used no
-processor time in ten idle seconds. With a 1 MB file open it is about 360 MB, with a 5 MB file 1.2 to 1.3 GB.
+processor time in ten idle seconds. With a 3.7 MB text file open it was 160 MB, of which 65 were its own (before the editor for
+large files: 1.2 to 1.3 GB with 5 MB).
 
 ## The screenshots
 

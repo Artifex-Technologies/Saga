@@ -58,7 +58,7 @@ It runs on Wayland and X11. What it needs is in [Building](docs/BUILDING.md).
 
 - Notes in `~/Documents/Notes` are written to their files as you type. A file from anywhere else gets your changes with Ctrl+S; until
   then they are kept with the tab.
-- Typing gets slow in files over about 1 MB.
+- The formatted page of a Markdown file over about 1 MB is slow. Its text is not.
 - Files over 8 MB and files that are not UTF-8 text are not opened.
 - An untitled tab cannot be drawn on until it has a file.
 - Other programs show a note without its drawing.

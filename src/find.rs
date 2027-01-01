@@ -12,6 +12,9 @@ pub struct Match {
 
 /// A letter in lower case when that is one letter too (so "ß" or "İ" stay as they are, and a match never changes length).
 fn fold(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
     let mut lower = c.to_lowercase();
     match (lower.next(), lower.next()) {
         (Some(l), None) => l,
@@ -22,37 +25,22 @@ fn fold(c: char) -> char {
 /// Every match of `query` in `text`, first to last, letters in either case alike. None for an empty query.
 pub fn find_all(text: &str, query: &str) -> Vec<Match> {
     let q: Vec<char> = query.chars().map(fold).collect();
-    if q.is_empty() {
-        return vec![];
-    }
-    let t: Vec<char> = text.chars().map(fold).collect();
+    let Some((first, rest)) = q.split_first() else { return vec![] };
     let mut found = vec![];
-    let mut i = 0;
-    while i + q.len() <= t.len() {
-        if t[i..i + q.len()] == q[..] {
-            found.push(i..i + q.len());
-            i += q.len();
-        } else {
-            i += 1;
+    let (mut letters, mut at) = (text.char_indices(), 0);
+    while let Some((start, c)) = letters.next() {
+        if fold(c) == *first {
+            let mut after = letters.clone();
+            if rest.iter().all(|q| after.next().is_some_and(|(_, c)| fold(c) == *q)) {
+                found.push(Match { chars: at..at + q.len(), bytes: start..after.offset() });
+                at += q.len();
+                letters = after;
+                continue;
+            }
         }
+        at += 1;
     }
-    // the byte offsets, in one walk through the text (the matches come in order)
-    let mut offsets = text.char_indices().map(|(b, _)| b).chain([text.len()]);
-    let (mut next, mut last) = (0, 0);
-    let mut byte_of = |c: usize| {
-        while next <= c {
-            last = offsets.next().unwrap_or(text.len());
-            next += 1;
-        }
-        last
-    };
     found
-        .into_iter()
-        .map(|r| {
-            let bytes = byte_of(r.start)..byte_of(r.end);
-            Match { chars: r, bytes }
-        })
-        .collect()
 }
 
 /// `text` with every match of `query` replaced by `with`, and how many there were.
