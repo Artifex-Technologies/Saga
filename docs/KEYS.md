@@ -23,9 +23,9 @@
 | F5 | Read the tab's file again if another program changed it |
 | Alt + Z | Word wrap on or off |
 | Ctrl + + / Ctrl + − / Ctrl + 0 | Bigger, smaller, back to 100 % (Ctrl + wheel works too) |
-| Ctrl + Shift + D | The Draw switch on a Markdown or `.txt` tab's page (its drawing kept beside it in `Name.mtzy`): the pen (or mouse) draws, or points and scrolls |
+| Ctrl + Shift + D | The Draw switch on a Markdown or `.txt` tab's page (its drawing kept beside it in `Name.mtzy`): the pen (or mouse) draws, or points and selects |
 | Ctrl + Z / Ctrl + Shift + Z, Ctrl + Y | Undo / redo: in the text what was typed; on a page with ink (formatted, or both views while the text does not have the keyboard) the last drawing step |
-| Ctrl + X, Ctrl + C, Ctrl + A | Cut, copy, select all in the text |
+| Ctrl + X, Ctrl + C, Ctrl + A | Cut, copy, select all in the text; on a formatted page copy and select all (not while drawing). Esc lets a page's selection go |
 | Delete, Backspace | On a page while drawing: remove what the Lasso selected (Esc lets the selection go) |
 | Ctrl + Shift + L | Show or hide the sidebar (Search, Pinned, Recent, Folders) |
 | Ctrl + Shift + W | Close the window (never asks: the tabs stay) |

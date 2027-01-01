@@ -4,15 +4,17 @@
 //!
 //! Links to web pages open in the browser, links to other Markdown and text files open in a tab of their own (Alt+Left goes
 //! back), `#anchors` scroll to their heading, and links to anything else open in its own program. Nothing is fetched from the
-//! web: a picture on the web shows as a link. HTML in a file is never run (md.rs).
+//! web: a picture on the web shows as a link. HTML in a file is never run (md.rs). The page's text is selected and copied there
+//! (select.rs).
 
 use crate::find;
 use crate::highlight;
 use crate::ink::Place;
 use crate::md::{slug, Alert, Block, Inline, Item, Style};
+use crate::select::{Runs, Selection};
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Label, Layout, Margin, Rect, RichText, Sense,
-    Stroke,
+    self, pos2, scroll_area::DragScroll, scroll_area::ScrollSource, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily,
+    FontId, Label, Layout, Margin, Rect, RichText, Sense, Stroke,
 };
 use std::path::{Path, PathBuf};
 use yggdrasil_ui::theme::{self, Palette};
@@ -233,6 +235,9 @@ struct Page<'a> {
     active: Vec<(Place, f32, f32)>,
     float_rects: &'a mut Vec<(usize, Rect)>,
     column: (f32, f32),
+    /// The text as it is drawn, to select in, and what the page's scroll areas are scrolled by.
+    runs: Runs,
+    scroll: ScrollSource,
 }
 
 impl Page<'_> {
@@ -279,6 +284,15 @@ pub struct Look<'a> {
     pub jump: bool,
     /// A page (ink.rs): laid out at its own width and text size, scaled as a whole.
     pub fixed: Option<Fixed<'a>>,
+    /// The selection in the page's text (None: it is drawn on, and its text cannot be selected).
+    pub select: Option<Select<'a>>,
+}
+
+/// The selection, whether the press now is a finger's (it scrolls), and whether the selected text is asked for (`Out::text`).
+pub struct Select<'a> {
+    pub sel: &'a mut Selection,
+    pub finger: bool,
+    pub copy: bool,
 }
 
 /// How a page is laid out: its width and text size (page units), its own fonts (`page_fonts`, None: the usual ones), the
@@ -318,12 +332,14 @@ pub type Overlay<'a> = dyn FnMut(&mut egui::Ui, &Laid) + 'a;
 /// The gap between a wrapped picture and the text beside it (page units).
 const WRAP_GAP: f32 = 14.0;
 
-/// What a frame of the page gave back: a link clicked, a code block copied, where each of Find's matches was drawn, where each
-/// of the page's own (top-level) blocks begins from the top of the page, how far the page is scrolled, and how tall it is.
+/// What a frame of the page gave back: a link clicked, a code block copied, the selected text when it was asked for, where each of
+/// Find's matches was drawn, where each of the page's own (top-level) blocks begins from the top of the page, how far the page is
+/// scrolled, and how tall it is.
 #[derive(Default)]
 pub struct Out {
     pub clicked: Option<String>,
     pub copied: bool,
+    pub text: Option<String>,
     pub hits: Vec<Rect>,
     pub tops: Vec<f32>,
     pub offset: f32,
@@ -337,13 +353,17 @@ pub fn show(
     ui: &mut egui::Ui,
     id: u64,
     blocks_: &[Block],
-    look: &Look,
+    mut look: Look,
     anchor: &mut Option<String>,
     scroll_to: Option<f32>,
     overlay: Option<&mut Overlay>,
 ) -> Out {
     let mut out = Out::default();
-    let mut area = egui::ScrollArea::vertical().id_salt(("notes-page", id)).auto_shrink([false, false]);
+    // (egui scrolls by dragging once it has seen a finger, also with the mouse: that selects)
+    let selecting =
+        look.select.as_ref().is_some_and(|s| !s.finger) && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+    let scroll = ScrollSource { drag: if selecting { DragScroll::Never } else { DragScroll::OnTouch }, ..Default::default() };
+    let mut area = egui::ScrollArea::vertical().id_salt(("notes-page", id)).auto_shrink([false, false]).scroll_source(scroll);
     if let Some(y) = scroll_to {
         area = area.vertical_scroll_offset(y);
     }
@@ -361,6 +381,7 @@ pub fn show(
         let pad = ((avail - width) / 2.0).max(0.0);
         ui.add_space(26.0);
         let mut float_rects = vec![];
+        let mut runs = Runs::default();
         ui.horizontal_top(|ui| {
             ui.add_space(pad);
             ui.vertical(|ui| {
@@ -391,6 +412,8 @@ pub fn show(
                     active: vec![],
                     float_rects: &mut float_rects,
                     column: (top_left.x, top_left.x + width),
+                    runs: Runs::default(),
+                    scroll,
                 };
                 if blocks_.is_empty() {
                     if look.fixed.is_none() {
@@ -399,6 +422,7 @@ pub fn show(
                 } else {
                     blocks(ui, &mut page, blocks_);
                 }
+                runs = page.runs;
                 if let Some(f) = &look.fixed {
                     let used = ui.cursor().top() - top_left.y;
                     if used < f.min_height * scale {
@@ -419,6 +443,12 @@ pub fn show(
             });
         });
         ui.add_space(60.0);
+        if let Some(s) = look.select.as_mut() {
+            runs.work(ui, s.sel, s.finger, look.pal);
+            if s.copy {
+                out.text = Some(runs.text(s.sel)).filter(|t| !t.is_empty());
+            }
+        }
     });
     out.offset = shown.state.clamped_offset().y;
     out.height = shown.content_size.y;
@@ -435,6 +465,12 @@ fn blocks(ui: &mut egui::Ui, c: &mut Page, bs: &[Block]) {
     for (i, b) in bs.iter().enumerate() {
         if i > 0 {
             ui.add_space(if matches!(b, Block::Heading { .. }) { c.size * 1.25 } else { c.size * 0.75 });
+            // copied, a list inside an item begins on the next line, and every other block after an empty one
+            let list = matches!(b, Block::List { .. });
+            c.runs.lines(if list && c.runs.in_list() { 1 } else { 2 });
+            if !list && !matches!(b, Block::Code { .. }) {
+                c.runs.indent();
+            }
         }
         if c.nest == 1 {
             c.tops.push(ui.cursor().top() - c.origin);
@@ -520,6 +556,7 @@ fn block(ui: &mut egui::Ui, c: &mut Page, b: &Block) {
             ui.horizontal_top(|ui| {
                 ui.label(RichText::new(format!("[{label}]")).size(c.size * 0.85).color(c.pal.dim));
                 ui.add_space(6.0);
+                c.runs.mark(&format!("[{label}] "));
                 ui.vertical(|ui| {
                     let old = c.size;
                     c.size *= 0.92;
@@ -541,8 +578,22 @@ fn rule(ui: &mut egui::Ui, c: &Page) {
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, c.pal.border));
 }
 
+/// A piece of the page's text, drawn as egui draws a label and noted for the selection (`code`: a code block's).
+fn text(ui: &mut egui::Ui, c: &mut Page, label: Label, code: bool) -> egui::Response {
+    let (pos, galley, resp) = label.layout_in_ui(ui);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text()));
+    let shape = ui.is_rect_visible(resp.rect).then(|| {
+        // (a link the Tab key has reached)
+        let line = if resp.has_focus() { Stroke::new(1.0, ui.style().interact(&resp).text_color()) } else { Stroke::NONE };
+        ui.painter().add(egui::epaint::TextShape::new(pos, galley.clone(), c.text).with_underline(line))
+    });
+    c.runs.add(galley, pos, ui.clip_rect(), shape, code, resp.is_pointer_button_down_on());
+    resp
+}
+
 /// Words, styles, links and pictures, wrapping at the page's width.
 fn inlines(ui: &mut egui::Ui, c: &mut Page, inl: &[Inline], size: f32, heading: bool, color: Color32) {
+    c.runs.paragraph();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, size * 0.32);
         for i in inl {
@@ -594,11 +645,8 @@ fn inlines(ui: &mut egui::Ui, c: &mut Page, inl: &[Inline], size: f32, heading: 
                         }
                         let resp = match link {
                             Some(url) => {
-                                let r = ui
-                                    .add(
-                                        Label::new(if current { rt.underline() } else { rt.color(c.link()).underline() })
-                                            .sense(Sense::click()),
-                                    )
+                                let rt = if current { rt.underline() } else { rt.color(c.link()).underline() };
+                                let r = self::text(ui, c, Label::new(rt).sense(Sense::click()), false)
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text(url.as_str());
                                 if r.clicked() {
@@ -606,7 +654,7 @@ fn inlines(ui: &mut egui::Ui, c: &mut Page, inl: &[Inline], size: f32, heading: 
                                 }
                                 r
                             }
-                            None => ui.add(Label::new(rt)),
+                            None => self::text(ui, c, Label::new(rt), false),
                         };
                         if hit {
                             c.hits.push(resp.rect);
@@ -614,7 +662,10 @@ fn inlines(ui: &mut egui::Ui, c: &mut Page, inl: &[Inline], size: f32, heading: 
                     }
                 }
                 Inline::Image { url, alt, link } => picture(ui, c, url, alt, link.as_deref(), size),
-                Inline::Break => ui.end_row(),
+                Inline::Break => {
+                    c.runs.line_break();
+                    ui.end_row();
+                }
             }
         }
     });
@@ -644,15 +695,14 @@ fn picture(ui: &mut egui::Ui, c: &mut Page, url: &str, alt: &str, link: Option<&
             let label = if alt.trim().is_empty() { "picture" } else { alt.trim() };
             let rt = RichText::new(format!("[{label}]")).size(size * 0.9).color(if web { c.link() } else { c.pal.dim });
             if web {
-                let r = ui
-                    .add(Label::new(rt.underline()).sense(Sense::click()))
+                let r = text(ui, c, Label::new(rt.underline()).sense(Sense::click()), false)
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(format!("A picture on the web (not loaded): {url}"));
                 if r.clicked() {
                     *c.clicked = Some(link.unwrap_or(url).to_string());
                 }
             } else {
-                ui.add(Label::new(rt)).on_hover_text(format!("Picture not found: {url}"));
+                text(ui, c, Label::new(rt), false).on_hover_text(format!("Picture not found: {url}"));
             }
         }
     }
@@ -676,7 +726,8 @@ fn code_block(ui: &mut egui::Ui, c: &mut Page, lang: &str, text: &str) {
                 }
             });
         });
-        egui::ScrollArea::horizontal().id_salt(("code", id)).show(ui, |ui| {
+        c.runs.paragraph();
+        egui::ScrollArea::horizontal().id_salt(("code", id)).scroll_source(c.scroll).show(ui, |ui| {
             let font = FontId::new(c.size * 0.86, c.family(Style { code: true, ..Default::default() }));
             // coloured by the block's language (highlight.rs); one it does not know is plain
             let mut job = egui::text::LayoutJob::default();
@@ -709,7 +760,7 @@ fn code_block(ui: &mut egui::Ui, c: &mut Page, lang: &str, text: &str) {
                 }
                 job.append(&text[a..b], 0.0, format);
             }
-            let resp = ui.add(Label::new(job).extend());
+            let resp = self::text(ui, c, Label::new(job).extend(), true);
             // the block's place for each of its matches (Find scrolls to it)
             c.hits.extend(std::iter::repeat_n(resp.rect, hits.len()));
         });
@@ -729,7 +780,10 @@ fn quote(ui: &mut egui::Ui, c: &mut Page, alert: Option<Alert>, inner: &[Block])
         ui.set_width(ui.available_width());
         if !name.is_empty() {
             let f = c.family(Style { bold: true, ..Default::default() });
-            ui.label(RichText::new(name).size(c.size).family(f).color(theme::readable_on_dark(bar)));
+            c.runs.paragraph();
+            text(ui, c, Label::new(RichText::new(name).size(c.size).family(f).color(theme::readable_on_dark(bar))), false);
+            c.runs.lines(1);
+            c.runs.indent();
             ui.add_space(2.0);
         }
         let old = c.text;
@@ -747,6 +801,17 @@ fn list(ui: &mut egui::Ui, c: &mut Page, start: Option<u64>, items: &[Item]) {
     c.depth += 1;
     let bullet = (c.depth - 1).min(2);
     for (k, item) in items.iter().enumerate() {
+        let mark = match (item.task, start) {
+            (Some(done), _) => if done { "- [x] " } else { "- [ ] " }.to_string(),
+            (None, Some(s)) => format!("{}. ", s + k as u64),
+            (None, None) => "- ".to_string(),
+        };
+        // what is in the item is set in as far as its text, as Markdown has it (a checkbox is part of the text)
+        let inside = if item.task.is_some() { 2 } else { mark.len() as isize };
+        c.runs.lines(1);
+        c.runs.indent();
+        c.runs.mark(&mark);
+        c.runs.set_in(inside);
         ui.horizontal_top(|ui| {
             let w = c.size * 1.7;
             let (rect, _) = ui.allocate_exact_size(vec2(w, c.size * 1.35), Sense::hover());
@@ -796,6 +861,7 @@ fn list(ui: &mut egui::Ui, c: &mut Page, start: Option<u64>, items: &[Item]) {
                 blocks(ui, c, &item.blocks);
             });
         });
+        c.runs.set_in(-inside);
         if k + 1 < items.len() {
             ui.add_space(c.size * 0.2);
         }
@@ -808,24 +874,20 @@ fn table(ui: &mut egui::Ui, c: &mut Page, head: &[Vec<Inline>], rows: &[Vec<Vec<
     let id = c.n;
     let cols = head.len().max(rows.iter().map(|r| r.len()).max().unwrap_or(0)).max(1);
     let cell_w = ((c.width - 40.0) / cols as f32 - 18.0).max(110.0);
-    egui::ScrollArea::horizontal().id_salt(("table", id)).show(ui, |ui| {
+    egui::ScrollArea::horizontal().id_salt(("table", id)).scroll_source(c.scroll).show(ui, |ui| {
         egui::Frame::new().stroke(Stroke::new(1.0, c.pal.border)).corner_radius(6).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
             egui::Grid::new(("grid", id)).striped(true).spacing([18.0, 8.0]).show(ui, |ui| {
-                for cell in head {
-                    ui.vertical(|ui| {
-                        ui.set_max_width(cell_w);
-                        inlines(ui, c, cell, c.size * 0.95, true, c.text);
-                    });
-                }
-                ui.end_row();
-                for row in rows {
-                    for cell in row {
-                        ui.vertical(|ui| {
+                for (k, row) in std::iter::once(head).chain(rows.iter().map(Vec::as_slice)).enumerate() {
+                    let mut drawn = vec![];
+                    for (col, cell) in row.iter().enumerate() {
+                        c.runs.cell(col, k == 0);
+                        let r = ui.vertical(|ui| {
                             ui.set_max_width(cell_w);
-                            let color = c.text;
-                            inlines(ui, c, cell, c.size * 0.95, false, color);
+                            inlines(ui, c, cell, c.size * 0.95, k == 0, c.text);
                         });
+                        drawn.push(r.response.rect);
                     }
+                    c.runs.row(&drawn);
                     ui.end_row();
                 }
             });

@@ -32,6 +32,7 @@ mod mtzy;
 mod nib;
 mod page;
 mod pen;
+mod select;
 mod session;
 mod sidebar;
 mod signals;
@@ -125,6 +126,10 @@ enum Act {
     InsertPicture,
     /// The Edit menu's entries that work on the tab in front as their keys do.
     Edit(Edit),
+    /// All of a formatted page's text selected, what is selected there copied, or let go (Esc).
+    SelectPage,
+    CopyPage,
+    Unselect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +160,13 @@ enum PictureFrom {
 fn is_picture(p: &Path) -> bool {
     let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg")
+}
+
+/// What is selected on a formatted page: the tab, its text's generation, and the selection. There is one in the window at most.
+struct Selected {
+    tab: u64,
+    generation: u64,
+    sel: select::Selection,
 }
 
 /// A tab being dragged by its title (its id): dropped at the window's right edge, or on the other group, it goes there.
@@ -314,6 +326,9 @@ struct App {
     pages: Vec<Parsed>,
     /// Both views of the tabs shown that way, by tab id.
     twins: HashMap<u64, Twin>,
+    /// What is selected on a page, and whether it is to be copied as the page is drawn.
+    selected: Option<Selected>,
+    copy_page: bool,
     /// The heading a link asked for, and until when the page keeps scrolling to it (pictures load a moment after the page and
     /// push it down).
     anchor: Option<String>,
@@ -371,6 +386,8 @@ impl App {
             held: Vec::new(),
             pages: Vec::new(),
             twins: HashMap::new(),
+            selected: None,
+            copy_page: false,
             anchor: None,
             anchor_until: None,
             back: Vec::new(),
@@ -534,6 +551,10 @@ impl App {
         let can_go_back = !self.back.is_empty();
         let ink_keys = self.ink_keys(ctx);
         let can_draw = self.can_draw(active);
+        // a page's text has the keys that no text box and no dialog takes
+        let page_keys = !ctx.text_edit_focused() && self.side.dialog.is_none();
+        let selects = page_keys && self.can_select(active);
+        let unselects = page_keys && self.selected.is_some() && !egui::Popup::is_any_open(ctx);
         let mut acts: Vec<Act> = ctx.input_mut(|i| {
             // the ones with Shift (or Alt) first: Ctrl+S would also take Ctrl+Shift+S
             [
@@ -566,6 +587,10 @@ impl App {
                 (can_go_back && i.consume_key(Modifiers::ALT, Key::ArrowLeft), Act::Back),
                 (i.consume_key(Modifiers::NONE, Key::F5), Act::Reread),
                 (find_open && i.consume_key(Modifiers::NONE, Key::Escape), Act::CloseFind),
+                (selects && i.consume_key(cmd, Key::A), Act::SelectPage),
+                // (whatever is selected once the page is drawn: a slow frame has Ctrl+A and Ctrl+C)
+                (page_keys && i.events.iter().any(|e| matches!(e, egui::Event::Copy)), Act::CopyPage),
+                (unselects && i.consume_key(Modifiers::NONE, Key::Escape), Act::Unselect),
             ]
             .into_iter()
             .filter_map(|(pressed, a)| pressed.then_some(a))
@@ -601,7 +626,8 @@ impl App {
             }
             Act::Activate(t) => {
                 self.s.activate(t);
-                self.focus_editor = true;
+                // (a press on its page, beside its text, is at work there)
+                self.focus_editor = self.selected.as_ref().is_none_or(|s| s.tab != self.s.tabs[self.s.active].id);
             }
             Act::Cycle(forward) => {
                 self.s.cycle(forward);
@@ -719,6 +745,12 @@ impl App {
             }
             Act::InsertPicture => self.pick_pictures(ctx),
             Act::Edit(e) => self.edit(ctx, e, now),
+            Act::SelectPage => {
+                let t = &self.s.tabs[i];
+                self.selected = Some(Selected { tab: t.id, generation: t.generation, sel: select::Selection::all() });
+            }
+            Act::CopyPage => self.copy_page = true,
+            Act::Unselect => self.selected = None,
             Act::Sidebar => {
                 self.side.open = !self.side.open;
                 self.side.stale = true;
@@ -761,6 +793,7 @@ impl App {
         if !formatted {
             t.restore_view = true;
             self.focus_editor = true;
+            self.selected = None;
         }
         let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
         match e {
@@ -1010,6 +1043,7 @@ impl App {
         let side_open = self.side.open;
         let (can_draw, drawing, finger) = (self.can_draw(active), self.lib.data.draw, self.lib.data.finger);
         let ink_undo = t.sheet.as_ref().is_some_and(|s| s.can_undo());
+        let (can_select, selected) = (self.can_select(active), self.selected.as_ref().is_some_and(|s| s.tab == t.id));
         egui::Panel::top("menus").frame(Frame::new().fill(pal.bg).inner_margin(Margin::symmetric(6, 3))).show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 if sidebar::toggle_button(ui, pal, side_open).clicked() {
@@ -1028,7 +1062,7 @@ impl App {
                     item(ui, acts, "Close window", "Ctrl+Shift+W", Act::CloseWindow);
                 });
                 ui.menu_button("Edit", |ui| {
-                    // a formatted page shows only what works there: its text is not edited, and cannot be selected
+                    // a formatted page shows only what works there: its text is not edited, and not selected while it is drawn on
                     let (undo, picture) = (!formatted || ink_undo, formatted && can_draw && drawing);
                     if undo {
                         item(ui, acts, "Undo", "Ctrl+Z", Act::Edit(Edit::Undo));
@@ -1038,13 +1072,20 @@ impl App {
                     }
                     if !formatted {
                         item(ui, acts, "Cut", "Ctrl+X", Act::Edit(Edit::Cut));
+                    }
+                    // in both views the text's, but for a selection on the page
+                    if selected {
+                        item(ui, acts, "Copy", "Ctrl+C", Act::CopyPage);
+                    } else if !formatted {
                         item(ui, acts, "Copy", "Ctrl+C", Act::Edit(Edit::Copy));
+                    }
+                    if !formatted {
                         item(ui, acts, "Paste", "Ctrl+V", Act::Edit(Edit::Paste));
                         item(ui, acts, "Select all", "Ctrl+A", Act::Edit(Edit::SelectAll));
+                    } else if can_select {
+                        item(ui, acts, "Select all", "Ctrl+A", Act::SelectPage);
                     }
-                    if undo || picture {
-                        ui.separator();
-                    }
+                    ui.separator();
                     item(ui, acts, "Find", "Ctrl+F", Act::Find);
                     item(ui, acts, "Find next", "F3", Act::FindStep(true));
                     item(ui, acts, "Find previous", "Shift+F3", Act::FindStep(false));
@@ -1300,6 +1341,9 @@ impl App {
         self.pages.retain(|p| ids.contains(&p.id));
         self.twins.retain(|id, _| ids.contains(id));
         self.canvases.retain(|id, _| ids.contains(id));
+        if self.selected.as_ref().is_some_and(|s| !shown.iter().any(|&i| self.s.tabs[i].id == s.tab && self.can_select(i))) {
+            self.selected = None;
+        }
         let area = ui.available_rect_before_wrap();
         let mut rects = vec![];
         if let [one] = shown[..] {
@@ -1339,6 +1383,7 @@ impl App {
             }
             self.divider(ui, pal, area, x, &mut acts);
         }
+        self.copy_page = false;
         self.tab_drop(&ctx, pal, area, &rects, &mut acts);
         ui.advance_cursor_after_rect(area);
         acts
@@ -1527,6 +1572,10 @@ impl App {
             let edit = out.inner;
             let _ = edit.response.response.clone().accessible_name(format!("Text of {name}"));
             changed = edit.response.changed();
+            // the window has one selection: the text's, once the cursor is in it
+            if edit.response.has_focus() {
+                self.selected = None;
+            }
             if let Some(r) = edit.cursor_range {
                 cursor = [r.primary.index.0, r.secondary.index.0];
             }
@@ -1570,6 +1619,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.parsed(i);
         let mode = self.ink_mode(i);
+        let can_select = self.can_select(i);
         let system = self.system_font();
         let input = canvas::Input {
             draw: self.lib.data.draw,
@@ -1610,6 +1660,9 @@ impl App {
             Some(f) if front => (f.query.clone(), usize::MAX, false),
             _ => (String::new(), 0, false),
         };
+        let kept = self.selected.take_if(|s| s.tab == id).filter(|s| s.generation == generation);
+        let mut sel = kept.map(|s| s.sel).unwrap_or_default();
+        let copy = !sel.is_empty() && std::mem::take(&mut self.copy_page);
         let look = page::Look {
             pal,
             zoom: self.s.font_size / DEFAULT_FONT_SIZE,
@@ -1618,6 +1671,7 @@ impl App {
             current,
             jump,
             fixed,
+            select: can_select.then_some(page::Select { sel: &mut sel, finger: input.finger, copy }),
         };
         let mut none = None;
         let anchor = if front { &mut self.anchor } else { &mut none };
@@ -1633,7 +1687,7 @@ impl App {
         let overlay: Option<&mut page::Overlay> = if has_ink { Some(&mut ink_on) } else { None };
         let shown = egui::CentralPanel::default()
             .frame(Frame::new().fill(pal.bg))
-            .show(ui, |ui| page::show(ui, id, blocks, &look, anchor, scroll_to, overlay));
+            .show(ui, |ui| page::show(ui, id, blocks, look, anchor, scroll_to, overlay));
         self.canvases.insert(id, cv);
         match (mode, sheet) {
             (InkMode::Page, Some(sh)) => {
@@ -1652,7 +1706,13 @@ impl App {
         if find {
             self.text_rect = shown.response.rect;
         }
-        let out = shown.inner;
+        let mut out = shown.inner;
+        if let Some(text) = out.text.take() {
+            ctx.copy_text(text);
+        }
+        if !sel.is_over() && out.clicked.is_none() {
+            self.selected = Some(Selected { tab: id, generation, sel });
+        }
         if front && self.anchor.is_some() {
             let now = Instant::now();
             let until = *self.anchor_until.get_or_insert(now + Duration::from_millis(1500));
@@ -1689,6 +1749,12 @@ impl App {
     fn can_draw(&self, i: usize) -> bool {
         let t = &self.s.tabs[i];
         (t.formatted || t.both) && t.ink_error.is_none() && t.path.as_deref().is_some_and(mtzy::drawable)
+    }
+
+    /// The text on tab `i`'s page can be selected: it has one, and the Draw switch is off.
+    fn can_select(&self, i: usize) -> bool {
+        let t = &self.s.tabs[i];
+        (t.formatted || t.both) && !(self.lib.data.draw && self.can_draw(i))
     }
 
     /// How tab `i`'s page is drawn on.
@@ -1955,7 +2021,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let r = ui.add(Button::selectable(draw, "Draw"));
-                if r.on_hover_text("The pen (or mouse) draws on the page; off, it points and scrolls (Ctrl+Shift+D)").clicked() {
+                if r.on_hover_text("The pen (or mouse) draws on the page; off, it points and selects text (Ctrl+Shift+D)").clicked() {
                     acts.push(Act::Draw);
                 }
                 if !draw {
@@ -2955,8 +3021,8 @@ mod tests {
         assert_eq!(texts(&app), ["one", "2\n", "three"]);
     }
 
-    /// On a formatted page the Edit menu has only what works there: nothing of the text's, Paste picture while the Draw switch is
-    /// on, and Undo once there is ink to undo.
+    /// On a formatted page the Edit menu has only what works there: Select all, Copy once something is selected, neither while the
+    /// Draw switch is on but Paste picture, and Undo once there is ink to undo.
     #[test]
     fn the_edit_menu_on_a_page_has_only_what_works_there() {
         let d = Scratch::new("edit-menu-page");
@@ -2973,15 +3039,22 @@ mod tests {
             let all = names(out);
             ["Undo", "Cut", "Copy", "Paste", "Select all"]
                 .into_iter()
-                .filter(|w| all.iter().any(|n| n.starts_with(w) && n.contains("Ctrl+")))
+                .filter(|w| all.iter().any(|n| n.strip_prefix(w).is_some_and(|k| k.starts_with(" Ctrl+"))))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(have(&open_edit_menu(&ctx, &mut app)), [""; 0]);
+        assert_eq!(have(&open_edit_menu(&ctx, &mut app)), ["Select all"]);
         input_frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        from_edit_menu(&ctx, &mut app, "Select all");
+        assert_eq!(have(&open_edit_menu(&ctx, &mut app)), ["Copy", "Select all"]);
+        input_frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(app.selected.is_some(), "Esc closed the menu, and that alone");
+        assert_eq!(from_edit_menu(&ctx, &mut app, "Copy").0.as_deref(), Some("lighthouse"));
 
         app.act(&ctx, Act::Draw, Instant::now());
         frame(&ctx, &mut app, vec![]);
+        assert!(app.selected.is_none(), "drawing lets the selection go");
         let out = open_edit_menu(&ctx, &mut app);
+        assert_eq!(have(&out), [""; 0]);
         assert!(names(&out).contains("Paste picture Ctrl+V") && !have(&out).contains(&"Undo"), "{:?}", names(&out));
         input_frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
         let from = app.text_rect.center();
@@ -3006,6 +3079,304 @@ mod tests {
         from_edit_menu(&ctx, &mut app, "Undo");
         assert_eq!(strokes(&app), 0, "Undo takes the stroke back");
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "lighthouse\n");
+    }
+
+    /// Notes with `text` as a note's formatted page.
+    fn page_of(d: &Scratch, ctx: &egui::Context, text: &str) -> App {
+        ctx.enable_accesskit();
+        theme::apply(ctx, true, None);
+        let note = d.0.join("page.md");
+        std::fs::write(&note, text).unwrap();
+        let mut s = Session::restore(d.store().load());
+        s.open(&note).unwrap();
+        let mut app = App::new(ctx, d.store(), s, notes_lib(d), None);
+        input_frame(ctx, &mut app, vec![]);
+        input_frame(ctx, &mut app, vec![]);
+        app
+    }
+
+    /// Where the page's piece of text `label` is, as last drawn.
+    fn piece(ctx: &egui::Context, app: &mut App, label: &str) -> egui::Rect {
+        let out = input_frame(ctx, app, vec![]);
+        let update = out.platform_output.accesskit_update.as_ref().unwrap();
+        // (the text of a label is its value)
+        let named = |n: &egui::accesskit::Node| n.role() == egui::accesskit::Role::Label && n.value().or(n.label()) == Some(label);
+        let (_, n) = update.nodes.iter().find(|(_, n)| named(n)).unwrap_or_else(|| panic!("no {label}"));
+        let b = n.bounds().unwrap();
+        egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))
+    }
+
+    /// The mouse pressed at the first of `pts`, drawn through the others and let go at the last, a frame for each.
+    fn mouse_drag(ctx: &egui::Context, app: &mut App, pts: &[egui::Pos2]) {
+        let last = pts[pts.len() - 1];
+        input_frame(ctx, app, vec![egui::Event::PointerMoved(pts[0])]);
+        input_frame(ctx, app, vec![press(pts[0], egui::PointerButton::Primary, true)]);
+        for p in &pts[1..] {
+            input_frame(ctx, app, vec![egui::Event::PointerMoved(*p)]);
+        }
+        input_frame(ctx, app, vec![press(last, egui::PointerButton::Primary, false)]);
+    }
+
+    /// What Ctrl+C puts on the clipboard, if anything.
+    fn copied(ctx: &egui::Context, app: &mut App) -> Option<String> {
+        input_frame(ctx, app, vec![egui::Event::Copy]).platform_output.commands.into_iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    const BLOCKS: &str = "# Coast in May\n\nTwo **nig**hts by the [sea](b.md),\nand a walk.  \nThen home.\n\n\
+        - [x] book the room\n- [ ] the early train\n  1. seats\n  2. lunch\n\n> A quiet place.\n\n\
+        | Day | Tide |\n| --- | --- |\n| Mon | low |\n| Tue | |\n\n```sh\necho low tide\n\n  date\n```\n\n- last\n\n  more of it\n";
+
+    /// Ctrl+A takes all of a page, and the copy has it in reading order: an empty line between blocks, a list's items on their
+    /// lines with their marks, a table's cells with tabs between them, code as it is, and no space in a word that is half bold.
+    #[test]
+    fn all_of_a_page_is_copied_as_plain_text() {
+        let d = Scratch::new("page-copy");
+        let ctx = egui::Context::default();
+        let mut app = page_of(&d, &ctx, BLOCKS);
+        assert_eq!(copied(&ctx, &mut app), None, "nothing is selected");
+        input_frame(&ctx, &mut app, vec![key(Key::A, Modifiers::COMMAND)]);
+        assert_eq!(
+            copied(&ctx, &mut app).unwrap(),
+            "Coast in May\n\nTwo nights by the sea, and a walk.\nThen home.\n\n\
+             - [x] book the room\n- [ ] the early train\n  1. seats\n  2. lunch\n\nA quiet place.\n\n\
+             Day\tTide\nMon\tlow\nTue\t\n\necho low tide\n\n  date\n\n- last\n\n  more of it"
+        );
+        assert_eq!(app.s.tabs[0].text, BLOCKS);
+        // (a slow frame has both keys)
+        app.act(&ctx, Act::Unselect, Instant::now());
+        let out = input_frame(&ctx, &mut app, vec![key(Key::A, Modifiers::COMMAND), egui::Event::Copy]);
+        assert!(matches!(&out.platform_output.commands[..], [egui::OutputCommand::CopyText(t)] if t.starts_with("Coast in May")));
+        // in a field to type in, both keys are the field's
+        app.act(&ctx, Act::Unselect, Instant::now());
+        app.act(&ctx, Act::Find, Instant::now());
+        input_frame(&ctx, &mut app, vec![]);
+        input_frame(&ctx, &mut app, vec![egui::Event::Text("tide".into())]);
+        input_frame(&ctx, &mut app, vec![key(Key::A, Modifiers::COMMAND)]);
+        assert!(app.selected.is_none());
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("tide"));
+    }
+
+    /// The mouse takes text across headings, paragraphs, lists, tables and code, down or up; a double click a word (half of it
+    /// bold too), a triple click a paragraph or a line of code; a click elsewhere, or Esc, lets it go.
+    #[test]
+    fn text_on_a_page_is_selected_with_the_mouse() {
+        let d = Scratch::new("page-mouse");
+        let ctx = egui::Context::default();
+        let mut app = page_of(&d, &ctx, BLOCKS);
+        let heading = piece(&ctx, &mut app, "Coast in May");
+        let code = piece(&ctx, &mut app, "echo low tide\n\n  date");
+        let room = piece(&ctx, &mut app, "book the room");
+        let quiet = piece(&ctx, &mut app, "A quiet place.");
+        let (from, to) = (heading.left_center() + vec2(1.0, 0.0), quiet.right_center());
+        let all = "Coast in May\n\nTwo nights by the sea, and a walk.\nThen home.\n\n- [x] book the room\n- [ ] the early train\n  \
+                   1. seats\n  2. lunch\n\nA quiet place.";
+        mouse_drag(&ctx, &mut app, &[from, room.center(), to]);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some(all));
+        mouse_drag(&ctx, &mut app, &[to, room.center(), from]);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some(all), "upwards too");
+        // from one item to the next: both have their marks; within one there is none
+        let train = piece(&ctx, &mut app, "the early train");
+        mouse_drag(&ctx, &mut app, &[room.left_center(), train.right_center()]);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("- [x] book the room\n- [ ] the early train"));
+        mouse_drag(&ctx, &mut app, &[room.left_center(), room.right_center()]);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("book the room"));
+        // a cell to the one below it, and on into the code
+        let (tide, low) = (piece(&ctx, &mut app, "Tide"), piece(&ctx, &mut app, "low"));
+        mouse_drag(&ctx, &mut app, &[tide.left_center(), low.right_center()]);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("Tide\nMon\tlow"));
+        mouse_drag(&ctx, &mut app, &[low.left_center(), code.left_top() + vec2(1.0, 4.0)]);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("low\nTue"));
+
+        let clicks = |app: &mut App, at: egui::Pos2, n: usize| {
+            // (each time long after the last, so that the clicks are counted from one)
+            ctx.data_mut(|d| d.clear());
+            for _ in 0..n {
+                mouse_drag(&ctx, app, &[at]);
+            }
+            copied(&ctx, app)
+        };
+        let nig = piece(&ctx, &mut app, "nig");
+        assert_eq!(clicks(&mut app, nig.center(), 1), None, "a click lets it go");
+        assert_eq!(clicks(&mut app, nig.center(), 2).as_deref(), Some("nights"));
+        assert_eq!(clicks(&mut app, nig.center(), 3).as_deref(), Some("Two nights by the sea, and a walk.\nThen home."));
+        // (a slow frame has both clicks)
+        ctx.data_mut(|d| d.clear());
+        let click = [true, false].map(|down| press(nig.center(), egui::PointerButton::Primary, down));
+        input_frame(&ctx, &mut app, [click.clone(), click].concat());
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("nights"));
+        let first_line = code.left_top() + vec2(6.0, 6.0);
+        assert_eq!(clicks(&mut app, first_line, 2).as_deref(), Some("echo"));
+        assert_eq!(clicks(&mut app, first_line, 3).as_deref(), Some("echo low tide"));
+        input_frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert_eq!(copied(&ctx, &mut app), None, "Esc lets it go");
+        // a question over the window has the keys: Esc answers it, and the selection stays
+        input_frame(&ctx, &mut app, vec![key(Key::A, Modifiers::COMMAND)]);
+        app.side.dialog = Some(sidebar::Dialog::Clear);
+        input_frame(&ctx, &mut app, vec![]);
+        assert_eq!(copied(&ctx, &mut app), None);
+        input_frame(&ctx, &mut app, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(app.side.dialog.is_none() && app.selected.is_some());
+    }
+
+    /// A selection stays as the page is scrolled and zoomed, grows past the window's edge while the mouse is held there, and is
+    /// gone when the text changes. With nothing going on the window does no work.
+    #[test]
+    fn a_selection_outlives_scrolling_and_asks_for_no_frames() {
+        let d = Scratch::new("page-scroll");
+        let ctx = egui::Context::default();
+        let mut app = page_of(&d, &ctx, &long_readme());
+        let top = piece(&ctx, &mut app, "Project");
+        let at = app.text_rect.center();
+        input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(top.left_center())]);
+        input_frame(&ctx, &mut app, vec![press(top.left_center(), egui::PointerButton::Primary, true)]);
+        for _ in 0..30 {
+            input_frame(&ctx, &mut app, wheel(at, -400.0));
+        }
+        input_frame(&ctx, &mut app, vec![press(at, egui::PointerButton::Primary, false)]);
+        for _ in 0..60 {
+            input_frame(&ctx, &mut app, vec![]);
+        }
+        let text = copied(&ctx, &mut app).unwrap();
+        assert!(text.starts_with("Project\n\nIntro paragraph.\n\nSection 1\n\n") && text.contains("\n\nSection 9\n\n"), "{text}");
+        app.act(&ctx, Act::ZoomBy(1.3), Instant::now());
+        input_frame(&ctx, &mut app, vec![]);
+        assert_eq!(copied(&ctx, &mut app).as_ref(), Some(&text));
+        // (the cache is written half a second after the zoom)
+        frames_until(&ctx, &mut app, "the zoom kept", |app| !app.s.needs_write());
+        let mut out = input_frame(&ctx, &mut app, vec![]);
+        for _ in 0..10 {
+            out = input_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(app.selected.is_some());
+        let soonest = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+        assert!(soonest > Duration::from_secs(60), "a selection asks for no frame: {soonest:?}");
+
+        // held below the page, the page comes along
+        app.act(&ctx, Act::SelectPage, Instant::now());
+        let p = egui::pos2(at.x, app.text_rect.top() + 100.0);
+        let below = egui::pos2(at.x, app.text_rect.bottom() + 15.0);
+        input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(p), press(p, egui::PointerButton::Primary, true)]);
+        input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(below)]);
+        for _ in 0..5 {
+            input_frame(&ctx, &mut app, vec![]);
+        }
+        let few = copied(&ctx, &mut app).unwrap().len();
+        for _ in 0..200 {
+            input_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(copied(&ctx, &mut app).unwrap().len() > few + 300);
+        app.s.set_text(0, "other\n".into());
+        input_frame(&ctx, &mut app, vec![]);
+        assert!(app.selected.is_none(), "another text");
+    }
+
+    /// Nothing is selected while the Draw switch is on, nor by a finger, which scrolls; on such a screen the mouse still selects
+    /// and does not scroll.
+    #[test]
+    fn a_finger_scrolls_and_the_pen_draws_and_neither_selects() {
+        let d = Scratch::new("page-finger");
+        let ctx = egui::Context::default();
+        let mut app = page_of(&d, &ctx, &long_readme());
+        let at = app.text_rect.center();
+        let up: Vec<egui::Pos2> = (0..8).map(|k| at - vec2(0.0, k as f32 * 20.0)).collect();
+        let intro = |app: &mut App| piece(&ctx, app, "Intro paragraph.").top();
+        let was = intro(&mut app);
+        // (the first finger tells egui that there is a touch screen, the second scrolls)
+        finger_stroke(&ctx, &mut app, 1, &up);
+        finger_stroke(&ctx, &mut app, 2, &up);
+        for _ in 0..200 {
+            input_frame(&ctx, &mut app, vec![]);
+        }
+        let now = intro(&mut app);
+        assert!(now < was - 60.0, "the finger scrolls: {was} {now}");
+        assert!(app.selected.is_none() && copied(&ctx, &mut app).is_none(), "and selects nothing");
+        mouse_drag(&ctx, &mut app, &up);
+        for _ in 0..20 {
+            input_frame(&ctx, &mut app, vec![]);
+        }
+        assert!((intro(&mut app) - now).abs() < 2.0, "the mouse does not scroll");
+        assert!(copied(&ctx, &mut app).is_some_and(|t| t.len() > 100), "it selects");
+        // the finger scrolls on with the selection there, and its tap lets it go
+        input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+        finger_stroke(&ctx, &mut app, 3, &up);
+        assert!(intro(&mut app) < now - 60.0 && app.selected.is_some());
+        for _ in 0..200 {
+            input_frame(&ctx, &mut app, vec![]);
+        }
+        finger_stroke(&ctx, &mut app, 4, &[at]);
+        assert!(app.selected.is_none());
+
+        app.act(&ctx, Act::Draw, Instant::now());
+        input_frame(&ctx, &mut app, vec![]);
+        mouse_drag(&ctx, &mut app, &up);
+        input_frame(&ctx, &mut app, vec![key(Key::A, Modifiers::COMMAND)]);
+        assert!(app.selected.is_none() && copied(&ctx, &mut app).is_none());
+        assert_eq!(strokes(&app).len(), 1, "the mouse draws");
+        // the switch off again, the text under the ink is selected
+        app.act(&ctx, Act::Draw, Instant::now());
+        input_frame(&ctx, &mut app, vec![]);
+        mouse_drag(&ctx, &mut app, &up);
+        assert!(copied(&ctx, &mut app).is_some_and(|t| t.len() > 100) && strokes(&app).len() == 1);
+    }
+
+    /// A link opens by a click; a drag from it selects and opens nothing.
+    #[test]
+    fn a_link_on_a_page_opens_by_a_click_and_is_selected_by_a_drag() {
+        let d = Scratch::new("page-link");
+        let ctx = egui::Context::default();
+        std::fs::write(d.0.join("b.md"), "# Sea\n").unwrap();
+        let mut app = page_of(&d, &ctx, BLOCKS);
+        let (sea, home) = (piece(&ctx, &mut app, "sea"), piece(&ctx, &mut app, "Then home."));
+        mouse_drag(&ctx, &mut app, &[sea.left_center(), sea.center(), home.right_center()]);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("sea, and a walk.\nThen home."));
+        assert_eq!(app.s.tabs.len(), 1);
+        mouse_drag(&ctx, &mut app, &[sea.center()]);
+        assert_eq!(app.s.tabs.len(), 2, "the click opens it");
+        assert!(app.selected.is_none());
+    }
+
+    /// In both views the window has one selection: the page's until the text has the cursor again. Ctrl+C and the menu's Copy
+    /// take the one there is; the menu's Select all is the text's.
+    #[test]
+    fn both_views_have_one_selection() {
+        let d = Scratch::new("page-both");
+        let ctx = egui::Context::default();
+        let mut app = page_of(&d, &ctx, "# Title\n\nlighthouse\n");
+        app.act(&ctx, Act::ToggleBoth, Instant::now());
+        input_frame(&ctx, &mut app, vec![]);
+        input_frame(&ctx, &mut app, vec![]);
+        input_frame(&ctx, &mut app, vec![key(Key::A, Modifiers::COMMAND)]);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("# Title\n\nlighthouse\n"), "the text has the keyboard");
+        let word = piece(&ctx, &mut app, "lighthouse");
+        mouse_drag(&ctx, &mut app, &[word.left_center(), word.right_center()]);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("lighthouse"));
+        assert_eq!(from_edit_menu(&ctx, &mut app, "Copy").0.as_deref(), Some("lighthouse"));
+        input_frame(&ctx, &mut app, vec![key(Key::A, Modifiers::COMMAND)]);
+        assert_eq!(copied(&ctx, &mut app).as_deref(), Some("Title\n\nlighthouse"), "the page has it");
+        from_edit_menu(&ctx, &mut app, "Select all");
+        assert!(app.selected.is_none());
+        assert_eq!(from_edit_menu(&ctx, &mut app, "Copy").0.as_deref(), Some("# Title\n\nlighthouse\n"));
+        // a press on the page of the tab group behind brings it in front and selects there, though its tools, which show now, move
+        // the page down under the mouse
+        app.s.new_tab();
+        app.s.send_aside(1);
+        for _ in 0..3 {
+            input_frame(&ctx, &mut app, vec![]);
+        }
+        assert_eq!(app.s.active, 1);
+        let word = piece(&ctx, &mut app, "lighthouse");
+        input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(word.center())]);
+        input_frame(&ctx, &mut app, vec![press(word.center(), egui::PointerButton::Primary, true)]);
+        let moved = piece(&ctx, &mut app, "lighthouse");
+        assert!(app.s.active == 0 && moved.top() > word.bottom(), "{word:?} {moved:?}");
+        assert_eq!(copied(&ctx, &mut app), None, "the mouse has not moved");
+        input_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(moved.right_center())]);
+        input_frame(&ctx, &mut app, vec![press(moved.right_center(), egui::PointerButton::Primary, false)]);
+        let half = copied(&ctx, &mut app).unwrap();
+        assert!("lighthouse".ends_with(&half) && (4..7).contains(&half.len()), "{half}");
     }
 
     /// `FILE#heading`, handed over by another start: the file's page in front, at that heading, also when its tab showed the text.

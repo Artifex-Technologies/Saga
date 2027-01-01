@@ -136,8 +136,16 @@ pins made before the move keep working.
   Delete removes it and Ctrl+Z brings it back. A picture put on a page goes into the `.mtzy` (no assets folder), the text below
   makes room for it, and its place is kept; a label typed with the Text tool is kept.
 - The Edit menu, clicked: Undo, Cut, Copy, Paste and Select all are named with their keys and work on the text in front with the
-  selection it had, though the click took the keyboard from it; on a formatted page there is only Paste picture while the Draw
-  switch is on, and Undo once there is ink.
+  selection it had, though the click took the keyboard from it; on a formatted page there is Select all, Copy once something is
+  selected, neither but Paste picture while the Draw switch is on, and Undo once there is ink.
+- `select`, and selecting on a page (pointer events, headless): a drag across a heading, a paragraph, a list, a table and code, down
+  and up, and what it copies to the letter; a double click takes a word that is half bold, a triple click a paragraph or a line of
+  code; a click or Esc lets it go; Ctrl+A and Ctrl+C are a text field's while one has the keyboard. The selection stays when its
+  beginning is scrolled out of view and when the page is zoomed, grows while the mouse is held below the page, is gone with
+  another text, and asks for no frames. A finger scrolls and selects nothing, on a touch screen the mouse selects and does not
+  scroll, and with the Draw switch on the mouse draws. A link opens by a click and not by a drag. Both views have one selection,
+  the text's or the page's. Its color is told from the page and a code block, and text is read on it, dark and light, with
+  accents from black to white.
 - `FILE#heading` opens the file's page at that heading, also when its tab showed the source; a file with a # in its name opens as
   itself. A file another program changed while the window stays in front is not written over, by itself or with Ctrl+S, before
   the tab has asked; a note closed in that moment stays until it is closed again.
@@ -164,9 +172,9 @@ window closed, Notes ended by a signal or the compositor killed while the pen dr
 `tests/a11y/notes_a11y.sh` reads the window as a screen reader does, over AT-SPI, in the same kind of sandbox. It opens each part by
 a reader's click (the sidebar, a formatted note, the drawing tools, both views, the source, the menus, Find and Replace, a file
 changed by another program, a closed tab's Undo, two tab groups), looks for what belongs there by its name, and for anything
-without a name. Undo, Cut, Paste and Select all are clicked in the Edit menu with a real clipboard. It needs at-spi2-core and
-python-dbus, and Yggdrasil's compositor, so it is run by hand and not by this repository's checks. From an Yggdrasil checkout with
-its compositor built, after `cargo build` here:
+without a name. Undo, Cut, Paste and Select all are clicked in the Edit menu with a real clipboard, and Select all and Copy on a
+page. It needs at-spi2-core and python-dbus, and Yggdrasil's compositor, so it is run by hand and not by this repository's checks.
+From an Yggdrasil checkout with its compositor built, after `cargo build` here:
 
 ```
 ../Saga/tests/a11y/notes_a11y.sh --out /tmp/notes-a11y
