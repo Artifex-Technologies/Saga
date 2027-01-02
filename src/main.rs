@@ -159,12 +159,6 @@ enum PictureFrom {
     Pasted(Arc<egui::ColorImage>),
 }
 
-/// The kinds of pictures a page takes.
-fn is_picture(p: &Path) -> bool {
-    let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg")
-}
-
 /// What is selected on a formatted page: the tab, its text's generation, and the selection. There is one in the window at most.
 struct Selected {
     tab: u64,
@@ -313,6 +307,8 @@ struct App {
     inbox: Arc<Mutex<Vec<Vec<PathBuf>>>>,
     picked: Arc<Mutex<Option<Picked>>>,
     picking: bool,
+    /// The desktop's file chooser (the tests have their own).
+    choose: fn(files::Choose) -> Result<Vec<PathBuf>, String>,
     dark: bool,
     accent: Option<[u8; 3]>,
     find: Option<FindBar>,
@@ -379,6 +375,7 @@ impl App {
             text_rect: egui::Rect::NOTHING,
             picked: Arc::default(),
             picking: false,
+            choose: files::choose,
             dark: true,
             accent: None,
             find: None,
@@ -468,7 +465,7 @@ impl App {
     fn remember(&mut self, path: &Path) {
         if path.is_file() {
             if let Err(e) = self.lib.opened(path, sidebar::now_secs()) {
-                self.say(format!("Couldn't save the sidebar's lists: {e}"));
+                self.say(library::unlisted(e));
             }
             self.side.stale = true;
         }
@@ -503,14 +500,14 @@ impl App {
                 t.path.as_deref().and_then(Path::parent).map(Path::to_path_buf),
             )
         });
-        let (slot, ctx) = (self.picked.clone(), ctx.clone());
+        let (slot, choose, ctx) = (self.picked.clone(), self.choose, ctx.clone());
         std::thread::spawn(move || {
             let answer = match &save {
-                Some((id, name, folder)) => files::choose(Some((name, folder.as_deref()))).map(|p| match p.into_iter().next() {
+                Some((id, name, folder)) => choose(files::Choose::Save(name, folder.as_deref())).map(|p| match p.into_iter().next() {
                     Some(p) => Picked::SaveAs(*id, p),
                     None => Picked::Open(vec![]),
                 }),
-                None => files::choose(None).map(Picked::Open),
+                None => choose(files::Choose::Open).map(Picked::Open),
             };
             *slot.lock().unwrap() = Some(answer.unwrap_or_else(Picked::Failed));
             ctx.request_repaint();
@@ -542,7 +539,12 @@ impl App {
             Picked::Pictures(id, files) => {
                 if let Some(i) = self.s.tabs.iter().position(|t| t.id == id) {
                     for f in files {
-                        self.add_picture(i, PictureFrom::File(f), None);
+                        if files::is_picture(&f) {
+                            self.add_picture(i, PictureFrom::File(f), None);
+                        } else {
+                            let name = f.file_name().unwrap_or_default().to_string_lossy();
+                            self.say(format!("Couldn't add {name}. Choose a PNG, JPEG, GIF, WebP or SVG picture."));
+                        }
                     }
                 }
             }
@@ -761,7 +763,7 @@ impl App {
                 self.side.open = !self.side.open;
                 self.side.stale = true;
                 if let Err(e) = self.lib.set_open(self.side.open) {
-                    self.say(format!("Couldn't save the sidebar's lists: {e}"));
+                    self.say(library::unlisted(e));
                 }
             }
         }
@@ -895,7 +897,7 @@ impl App {
         let at = ctx.input(|i| i.pointer.hover_pos());
         for p in dropped {
             // a picture dropped on a page while drawing goes on it, where it was dropped
-            if self.lib.data.draw && self.can_draw(self.s.active) && is_picture(&p) {
+            if self.lib.data.draw && self.can_draw(self.s.active) && files::is_picture(&p) {
                 self.add_picture(self.s.active, PictureFrom::File(p), at);
             } else {
                 self.open(&p);
@@ -1851,9 +1853,9 @@ impl App {
         }
         self.picking = true;
         let id = self.s.tabs[self.s.active].id;
-        let (slot, ctx) = (self.picked.clone(), ctx.clone());
+        let (slot, choose, ctx) = (self.picked.clone(), self.choose, ctx.clone());
         std::thread::spawn(move || {
-            let answer = files::choose(None).map(|p| Picked::Pictures(id, p.into_iter().filter(|p| is_picture(p)).collect()));
+            let answer = choose(files::Choose::Pictures).map(|p| Picked::Pictures(id, p));
             *slot.lock().unwrap() = Some(answer.unwrap_or_else(Picked::Failed));
             ctx.request_repaint();
         });
@@ -1979,20 +1981,33 @@ impl App {
     pub(crate) fn move_note<T, E>(
         &mut self,
         note: &Path,
-        change: impl FnOnce(&mut library::Library) -> Result<T, E>,
+        change: impl FnOnce(&mut library::Library, &library::Avoid) -> Result<T, E>,
         new: impl FnOnce(&T) -> Option<PathBuf>,
     ) -> Result<T, E> {
         self.hand_pages();
         let _ = self.keeper.flush(note);
         self.hear_keeper();
+        let avoid = self.avoid(note);
         let still = self.keeper.still();
-        let done = change(&mut self.lib);
+        let done = change(&mut self.lib, &avoid);
         if let Some(new) = done.as_ref().ok().and_then(new) {
             self.s.moved(note, &new);
             self.keeper.moved(note, &new);
         }
         drop(still);
         done
+    }
+
+    /// What `note` keeps clear of under its new name: the other notes that are open, closed a moment ago, or with a drawing still to be
+    /// written. Two of one name would write their drawings over each other.
+    fn avoid(&self, note: &Path) -> library::Avoid {
+        const OPEN: &str = "is still open in another tab. Close it or choose another name.";
+        const CLOSING: &str = "was open a moment ago. Try again in a few seconds or choose another name.";
+        let open = self.s.tabs.iter().filter_map(|t| t.path.clone()).map(|p| (p, OPEN));
+        let closed = self.s.closed.iter().filter_map(|c| c.tab.path.clone()).chain(self.keeper.notes()).map(|p| (p, CLOSING));
+        let own = library::real(note);
+        let held = open.chain(closed).map(|(p, why)| (library::real(&p), why)).filter(|(p, _)| *p != own).collect();
+        library::Avoid { held, unwritten: self.keeper.unwritten(note).is_some_and(|s| !s.is_empty()) }
     }
 
     /// What became of the drawings that were handed over: a container that cannot be read is never written over, and the tab stops
@@ -2070,6 +2085,8 @@ impl App {
             ui.set_min_height(height);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
+                // (less than other buttons have, for one row in a window of usual width: a second one that comes and goes moves the page)
+                ui.spacing_mut().button_padding.x = 4.0;
                 let r = ui.add(Button::selectable(draw, "Draw"));
                 if r.on_hover_text("Draw on the page with a pen or mouse. Turn this off to select text. (Ctrl+Shift+D)").clicked() {
                     acts.push(Act::Draw);
@@ -2834,6 +2851,76 @@ mod tests {
         assert!(app.side.dialog.is_none() && root.join("plan.md").is_file() && !work.join("plan.md").exists());
     }
 
+    /// A rename whose pictures can't follow is one in the whole window: the tab, Recent, Pinned and the folder's list have the new name,
+    /// what is typed goes into the renamed file, the status bar says where the pictures are, and trying again takes them along.
+    #[test]
+    fn a_rename_that_leaves_pictures_behind_is_shown_everywhere() {
+        let d = Scratch::new("rename-pictures");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::apply(&ctx, true, None);
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+        app.side.open = true;
+        let at = |n: &str| d.0.join("Notes/Work").join(n);
+        for (file, what) in
+            [("Away.md", "# Trip\n\n![map](Away.assets/map.png)\n"), ("Away.assets/map.png", "map"), ("Beach.assets/other.png", "o")]
+        {
+            std::fs::create_dir_all(at(file).parent().unwrap()).unwrap();
+            std::fs::write(at(file), what).unwrap();
+        }
+        app.open(&at("Away.md"));
+        app.side_act(sidebar::Side::Pin(at("Away.md"), true));
+        app.side_act(sidebar::Side::Select(at("")));
+        app.side_act(sidebar::Side::AskRename(at("Away.md")));
+        app.side_act(sidebar::Side::Rename(at("Away.md"), "Beach".into()));
+        let beach = at("Beach.md");
+        let shown = |app: &mut App| {
+            app.refresh_library();
+            assert!(app.side.dialog.is_none());
+            assert_eq!(app.s.tabs[0].path.as_deref(), Some(beach.as_path()));
+            assert_eq!((app.s.tabs[0].title().as_str(), app.s.tabs[0].notice.is_none()), ("Beach.md", true));
+            assert_eq!((&app.lib.data.recent[0].path, &app.lib.data.pins[0]), (&library::real(&beach), &library::real(&beach)));
+            let rows: Vec<String> = controls(&frame(&ctx, app, vec![])).into_iter().filter_map(|(_, l)| l).collect();
+            assert!(rows.iter().filter(|r| r.starts_with("Beach")).count() >= 3 && !rows.iter().any(|r| r.contains("Away")), "{rows:?}");
+            assert_eq!(app.s.tabs[0].text, std::fs::read_to_string(&beach).unwrap());
+        };
+        shown(&mut app);
+        let said = app.note.take().unwrap().0;
+        assert_eq!(said, "Renamed. Its pictures are still in Away.assets: Beach.assets already exists");
+        assert!(app.s.tabs[0].text.contains("(Away.assets/map.png)"), "where the picture is");
+        app.s.set_text(0, app.s.tabs[0].text.clone() + "More.\n");
+        app.keep_notes(false, None);
+        assert!(std::fs::read_to_string(&beach).unwrap().ends_with("More.\n") && !at("Away.md").exists());
+
+        std::fs::remove_dir_all(at("Beach.assets")).unwrap();
+        app.side_act(sidebar::Side::Rename(beach.clone(), "Away".into()));
+        app.side_act(sidebar::Side::Rename(at("Away.md"), "Beach".into()));
+        shown(&mut app);
+        assert!(app.note.is_none(), "{:?}", app.note);
+        assert!(app.s.tabs[0].text.contains("(Beach.assets/map.png)") && at("Beach.assets/map.png").is_file());
+    }
+
+    /// A note is named from its first line and moved although the sidebar's lists can't be saved, and that is said.
+    #[test]
+    fn what_a_move_or_a_first_name_leaves_undone_is_said() {
+        let d = Scratch::new("side-told");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, d.store(), Session::restore(d.store().load()), notes_lib(&d), None);
+        app.side_act(sidebar::Side::NewNote);
+        app.side_act(sidebar::Side::NewFolder(d.0.join("Notes"), "Work".into()));
+        let list = d.store().dir().join("library.json");
+        std::fs::remove_file(&list).unwrap();
+        std::fs::create_dir(&list).unwrap();
+        app.note = None;
+        app.s.set_text(app.s.active, "Plan\nmilk\n".into());
+        app.keep_notes(false, None);
+        let said = |app: &mut App| app.note.take().unwrap().0;
+        assert!(said(&mut app).starts_with("Renamed. Couldn't save the sidebar's lists: "));
+        app.side_act(sidebar::Side::Move(d.0.join("Notes/Plan.md"), d.0.join("Notes/Work")));
+        assert!(said(&mut app).starts_with("Moved to Notes/Work. Couldn't save the sidebar's lists: "));
+        assert_eq!(app.s.tabs[app.s.active].path.as_deref(), Some(d.0.join("Notes/Work/Plan.md").as_path()));
+    }
+
     /// What is said in the bars and in a question is in the window and over nothing else, also in the smallest one. The answer that
     /// does what the question is about is the last one.
     #[test]
@@ -3040,7 +3127,7 @@ mod tests {
         let unnamed: Vec<_> = all.iter().filter(|(_, l)| l.is_none()).collect();
         assert!(unnamed.is_empty(), "controls without a name: {unnamed:?}");
         let names: HashSet<String> = all.into_iter().filter_map(|(_, l)| l).collect();
-        for want in ["Tags", "New tag", "Red", "Orange", "Grey", "Errands"] {
+        for want in ["Tags", "New tag", "Red", "Orange", "Gray", "Errands"] {
             assert!(names.contains(want), "{want} missing from {names:?}");
         }
 
@@ -4930,6 +5017,159 @@ mod tests {
             let left: Vec<_> = std::fs::read_dir(d.0.join("Notes")).unwrap().map(|e| e.unwrap().file_name()).collect();
             assert_eq!(left, ["Work"], "{how}: nothing under an old name");
         }
+    }
+
+    /// Renamed to a name that another drawing has: what was drawn stays with the note and what is drawn next joins it, and the other
+    /// drawing is as it was. A note with nothing drawn on it (or nothing any more) gets the one that has its new name, and shows it
+    /// before it is drawn on.
+    #[test]
+    fn a_note_renamed_to_the_name_of_another_drawing() {
+        for how in ["drawn", "undone", "never"] {
+            let d = Scratch::new("ink-taken");
+            let ctx = egui::Context::default();
+            let at = |n: &str| d.0.join("Notes").join(n);
+            let text = "# A\n\nText.\n";
+            let mut app = drawing(&d, &ctx, &at("Away.md"), text);
+            mtzy::write(&at("Beach.mtzy"), &at("Beach.md"), &mut mtzy::tests::drawn(text, false), text, 1).unwrap();
+            let other = std::fs::read(at("Beach.mtzy")).unwrap();
+            let drawn = how == "drawn";
+            if how != "never" {
+                line_down(&ctx, &mut app, 0);
+                line_down(&ctx, &mut app, 1);
+            }
+            if how == "undone" {
+                app.act(&ctx, Act::InkUndo(false), Instant::now());
+                app.act(&ctx, Act::InkUndo(false), Instant::now());
+                assert!(strokes(&app).is_empty());
+            }
+            app.side_act(sidebar::Side::Rename(at("Away.md"), "Beach".into()));
+            assert_eq!(app.s.tabs[0].path.as_deref(), Some(at("Beach.md").as_path()));
+            assert!(app.note.is_none() && !at("Away.mtzy").exists(), "{how}: {:?}", app.note);
+            assert_eq!(app.s.tabs[0].sheet.as_ref().unwrap().ink.labels.len(), if drawn { 0 } else { 1 }, "{how}");
+            frame(&ctx, &mut app, vec![]);
+            line_down(&ctx, &mut app, 4);
+            app.keep_pages(None);
+            assert_eq!(strokes(&app).len(), if drawn { 3 } else { 2 }, "{how}");
+            let container = at(if drawn { "Beach.md.mtzy" } else { "Beach.mtzy" });
+            assert_eq!(mtzy::find(&at("Beach.md")), mtzy::Found::Ours(container.clone()));
+            assert_eq!(mtzy::read(&container, &at("Beach.md")).unwrap().ink.strokes, strokes(&app));
+            assert_eq!(std::fs::read(at("Beach.mtzy")).unwrap() == other, drawn);
+        }
+    }
+
+    /// A drawing that could not be written yet has no container to go along: its note doesn't get a name whose container is another's.
+    #[test]
+    fn a_drawing_still_to_be_written_goes_over_no_other() {
+        let d = Scratch::new("ink-taken-later");
+        let ctx = egui::Context::default();
+        let at = |n: &str| d.0.join("Notes").join(n);
+        let text = "# A\n\nText.\n";
+        let mut app = drawing(&d, &ctx, &at("Away.md"), text);
+        mtzy::write(&at("Beach.mtzy"), &at("Beach.md"), &mut mtzy::tests::drawn(text, false), text, 1).unwrap();
+        let other = std::fs::read(at("Beach.mtzy")).unwrap();
+        let full = Arc::new(AtomicBool::new(true));
+        app.keeper = full_disk(&ctx, &full);
+        line_down(&ctx, &mut app, 0);
+        app.side_act(sidebar::Side::Rename(at("Away.md"), "Beach".into()));
+        assert_eq!(app.note.take().unwrap().0, "Beach.mtzy already exists. Choose another name.");
+        app.side_act(sidebar::Side::Rename(at("Away.md"), "Coast".into()));
+        full.store(false, Ordering::SeqCst);
+        eframe::App::on_exit(&mut app);
+        assert_eq!(mtzy::read(&at("Coast.mtzy"), &at("Coast.md")).unwrap().ink.strokes, strokes(&app));
+        assert_eq!(std::fs::read(at("Beach.mtzy")).unwrap(), other);
+
+        // taken back, and that could not be written: it doesn't come back from the container with the new name
+        let full = Arc::new(AtomicBool::new(true));
+        app.keeper = full_disk(&ctx, &full);
+        app.act(&ctx, Act::InkUndo(false), Instant::now());
+        app.side_act(sidebar::Side::Rename(at("Coast.md"), "Dunes".into()));
+        assert!(at("Dunes.mtzy").exists() && strokes(&app).is_empty());
+    }
+
+    /// No note gets the name of one that is still open though its file is gone, by Rename or from its first line: what is drawn on each
+    /// stays its own. The same while the other one can be brought back, and while its drawing is still to be written.
+    #[test]
+    fn no_note_gets_the_name_of_one_still_open() {
+        for how in ["open", "closed", "to be written"] {
+            let d = Scratch::new("ink-still-open");
+            let ctx = egui::Context::default();
+            let at = |n: &str| d.0.join("Notes").join(n);
+            let mut app = drawing(&d, &ctx, &at("Beach.md"), "# B\n\nText.\n");
+            let full = Arc::new(AtomicBool::new(false));
+            app.keeper = full_disk(&ctx, &full);
+            line_down(&ctx, &mut app, 0);
+            app.keep_pages(None);
+            std::fs::write(at("Away.md"), "# A\n\nText.\n").unwrap();
+            app.open(&at("Away.md"));
+            frame(&ctx, &mut app, vec![]);
+            frame(&ctx, &mut app, vec![]);
+            line_down(&ctx, &mut app, 0);
+            line_down(&ctx, &mut app, 1);
+            app.keep_pages(None);
+            std::fs::remove_file(at("Beach.md")).unwrap();
+            app.s.check_files();
+            if how == "to be written" {
+                full.store(true, Ordering::SeqCst);
+                app.s.activate(0);
+                frame(&ctx, &mut app, vec![]);
+                line_down(&ctx, &mut app, 1);
+            }
+            if how != "open" {
+                app.act(&ctx, Act::Close(0), Instant::now());
+                assert!(app.s.closed.is_some());
+            }
+            if how == "to be written" {
+                app.s.finish_close();
+            }
+            app.side_act(sidebar::Side::Rename(at("Away.md"), "Beach".into()));
+            let why = match how {
+                "open" => "is still open in another tab. Close it or choose another name.",
+                _ => "was open a moment ago. Try again in a few seconds or choose another name.",
+            };
+            assert_eq!(app.note.take().unwrap().0, format!("Beach.md {why}"));
+            app.side_act(sidebar::Side::NewNote);
+            let new = app.s.active;
+            app.s.set_text(new, "Beach\nmore\n".into());
+            app.keep_notes(false, None);
+            assert_eq!(app.s.tabs[new].path.as_deref(), Some(at("Beach 2.md").as_path()), "{how}");
+            full.store(false, Ordering::SeqCst);
+            app.s.undo_close();
+            if let Some(i) = app.s.tabs.iter().position(|t| t.title() == "Beach.md") {
+                app.s.activate(i);
+                frame(&ctx, &mut app, vec![]);
+                line_down(&ctx, &mut app, 1);
+            }
+            eframe::App::on_exit(&mut app);
+            for name in ["Away", "Beach"] {
+                let note = at(&format!("{name}.md"));
+                assert_eq!(mtzy::read(&mtzy::short_of(&note), &note).unwrap().ink.strokes.len(), 2, "{how}: {name}");
+            }
+        }
+    }
+
+    /// "Picture…" asks for pictures, and a chosen file that isn't one is told.
+    #[test]
+    fn the_picture_button_asks_for_pictures() {
+        let d = Scratch::new("ink-choose");
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = drawing(&d, &ctx, &d.0.join("Notes/p.md"), "# P\n");
+        app.choose = |what| match what {
+            files::Choose::Pictures => Ok(vec!["/none/clip.mov".into()]),
+            _ => Err("asked for something else".into()),
+        };
+        let at = place_of(&frame(&ctx, &mut app, vec![]), "Picture…");
+        for pressed in [true, false] {
+            frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at), press(at, egui::PointerButton::Primary, pressed)]);
+        }
+        assert!(app.picking);
+        let start = Instant::now();
+        while app.picked.lock().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(120));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.intake(&ctx);
+        assert_eq!(app.note.take().unwrap().0, "Couldn't add clip.mov. Choose a PNG, JPEG, GIF, WebP or SVG picture.");
     }
 
     /// A note closed while its drawing cannot be written: opened again it shows all of it, not what its container still has; and an

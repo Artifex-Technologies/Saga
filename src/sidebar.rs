@@ -286,7 +286,7 @@ impl App {
     /// listed note's name and first line.
     pub(crate) fn refresh_library(&mut self) {
         if let Err(e) = self.lib.prune() {
-            self.say(format!("Couldn't save the sidebar's lists: {e}"));
+            self.say(library::unlisted(e));
         }
         let side = &mut self.side;
         side.folders = self.lib.folders();
@@ -613,10 +613,13 @@ impl App {
             Side::Rename(p, name) => {
                 // its text written first, so the renamed file has it
                 self.keep_notes(false, None);
-                match self.move_note(&p, |lib| lib.rename(&p, &name), |new| Some(new.clone())) {
-                    Ok(_) => {
+                match self.move_note(&p, |lib, avoid| lib.rename(&p, &name, avoid), |went| Some(went.note.clone())) {
+                    Ok(went) => {
                         self.side.dialog = None;
                         self.side.stale = true;
+                        // (its links may have been rewritten, as in `relocate`)
+                        self.s.check_files();
+                        self.tell("Renamed", &went.told);
                     }
                     Err(e) => self.say(e),
                 }
@@ -662,9 +665,16 @@ impl App {
         }
     }
 
+    /// Says that a note was renamed or moved, and what did not go along with it, if anything.
+    fn tell(&mut self, done: &str, told: &[String]) {
+        if !told.is_empty() {
+            self.say(format!("{done}. {}", told.join(". ")));
+        }
+    }
+
     fn kept(&mut self, r: std::io::Result<()>) {
         if let Err(e) = r {
-            self.say(format!("Couldn't save the sidebar's lists: {e}"));
+            self.say(library::unlisted(e));
         }
         self.side.stale = true;
     }
@@ -673,17 +683,22 @@ impl App {
     fn relocate(&mut self, src: &Path, dest: &Path, mode: Mode, outside: bool) {
         self.keep_notes(false, None);
         let moves = mode == Mode::Move;
-        let done =
-            self.move_note(src, |lib| library::relocate(src, dest, mode, outside, &lib.tags), |new: &PathBuf| moves.then(|| new.clone()));
+        let done = self.move_note(
+            src,
+            |lib, avoid| library::relocate(src, dest, mode, outside, &lib.tags, avoid),
+            |went: &library::Went| moves.then(|| went.note.clone()),
+        );
         match done {
-            Ok(new) => {
+            Ok(mut went) => {
                 if moves {
-                    self.lib.renamed(src, &new);
+                    went.told.extend(self.lib.renamed(src, &went.note).err().map(library::unlisted));
                 }
                 // a note whose links were rewritten: an open tab without edits of its own shows the new text
                 self.s.check_files();
                 let verb = if moves { "Moved" } else { "Copied" };
-                self.say(format!("{verb} to {}", folder_label(&self.lib.root, dest)));
+                let done = format!("{verb} to {}", folder_label(&self.lib.root, dest));
+                self.say(done.clone());
+                self.tell(&done, &went.told);
             }
             Err(e) => self.say(e),
         }
@@ -707,10 +722,13 @@ impl App {
                 let names_it = !text.trim().is_empty();
                 if names_it && (all || i != active || leaving == Some(i) || line_done) {
                     let text = text.clone();
-                    match self.move_note(&path, |lib| lib.name_from(&path, &text), Clone::clone) {
-                        Ok(Some(new)) => {
-                            path = new;
+                    let named =
+                        self.move_note(&path, |lib, avoid| lib.name_from(&path, &text, avoid), |w| w.as_ref().map(|w| w.note.clone()));
+                    match named {
+                        Ok(Some(went)) => {
                             self.side.stale = true;
+                            self.tell("Renamed", &went.told);
+                            path = went.note;
                         }
                         Ok(None) => {}
                         Err(e) => self.say(e),

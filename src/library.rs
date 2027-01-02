@@ -83,6 +83,30 @@ pub enum Mode {
     Copy,
 }
 
+/// What became of a note that was renamed, moved or copied: where it is now, and what its person is told besides (what stayed behind,
+/// where and why; nothing when all of it went along).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Went {
+    pub note: PathBuf,
+    pub told: Vec<String>,
+}
+
+/// What a note that is renamed or moved keeps clear of besides the files there are, so that no drawing is written over another.
+#[derive(Default)]
+pub struct Avoid {
+    /// The notes that are open (also those whose files are gone), and what is said when one's name is asked for.
+    pub held: Vec<(PathBuf, &'static str)>,
+    /// The note's own drawing could not be written yet: it goes to whatever container has the note's name then.
+    pub unwritten: bool,
+}
+
+impl Avoid {
+    fn held(&self, note: &Path) -> Option<&'static str> {
+        let note = real(note);
+        self.held.iter().find(|(p, _)| *p == note).map(|(_, why)| *why)
+    }
+}
+
 /// What the sidebar shows of a note: its name, and its first line of text.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Preview {
@@ -233,7 +257,7 @@ impl Library {
         let mut n = 1;
         let path = loop {
             let p = dir.join(numbered("Untitled", n, "md"));
-            if !assets_of(&p).exists() && !mtzy::short_of(&p).exists() {
+            if free(&p, &Avoid::default()) {
                 match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
                     Ok(_) => break p,
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -243,7 +267,8 @@ impl Library {
             n += 1;
         };
         self.data.unnamed.push(real(&path));
-        self.save()?;
+        // (the note is there; that the lists can't be saved is said when it is opened: `opened`)
+        let _ = self.save();
         Ok(path)
     }
 
@@ -254,29 +279,27 @@ impl Library {
     }
 
     /// A note made from the sidebar named after the first line of `text`, once: the file (and its assets folder) renamed, and
-    /// never again by itself. The new path, or none when it keeps its name (no first line yet, or not one to be named).
-    pub fn name_from(&mut self, path: &Path, text: &str) -> Result<Option<PathBuf>, String> {
+    /// never again by itself. Its new name, or none when it keeps its own (no first line yet, or not one to be named).
+    pub fn name_from(&mut self, path: &Path, text: &str, avoid: &Avoid) -> Result<Option<Went>, String> {
         if !self.is_unnamed(path) {
             return Ok(None);
         }
         let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) else { return Ok(None) };
         let base = note_name(line);
         let dir = path.parent().unwrap_or(Path::new("/"));
-        let new = if stem_of(path) == base { path.to_path_buf() } else { unique(dir, &base, &ext_of(path), Some(path)) };
-        let unnamed = real(path);
-        if new != path {
-            rename_with_assets(path, &new, &self.tags)?;
-            self.renamed(path, &new);
+        let new = if stem_of(path) == base { path.to_path_buf() } else { unique(dir, &base, &ext_of(path), Some(path), avoid) };
+        if new == path {
+            let named = real(path);
+            self.data.unnamed.retain(|u| *u != named);
+            self.save().map_err(unlisted)?;
+            return Ok(None);
         }
-        let named = real(&new);
-        self.data.unnamed.retain(|u| *u != unnamed && *u != named);
-        self.save().map_err(|e| format!("Couldn't save the sidebar's lists: {e}"))?;
-        Ok((new != path).then_some(new))
+        self.rename_to(path, new).map(Some)
     }
 
     /// Right-click > Rename: `path` named `name` (its ending kept when `name` has none); its assets folder follows and the
-    /// links to it are rewritten. Never over another file.
-    pub fn rename(&mut self, path: &Path, name: &str) -> Result<PathBuf, String> {
+    /// links to it are rewritten. Never over another file, nor to the name of a note that is still open. Err: nothing has changed.
+    pub fn rename(&mut self, path: &Path, name: &str, avoid: &Avoid) -> Result<Went, String> {
         let name = clean_name(name);
         if name.is_empty() {
             return Err("Enter a name for the note".into());
@@ -285,22 +308,34 @@ impl Library {
         let file = if Path::new(&name).extension().is_some() || ext.is_empty() { name.clone() } else { format!("{name}.{ext}") };
         let new = path.parent().unwrap_or(Path::new("/")).join(&file);
         if new == path {
-            return Ok(new);
+            return Ok(Went { note: new, told: vec![] });
         }
         // a different case of the same name is the same file on some disks: only a real other file is refused
-        if new.exists() && !same_file(&new, path) {
+        if is_there(&new) && !same_file(&new, path) {
             return Err(format!("{file} already exists. Choose another name."));
         }
+        if let Some(why) = avoid.held(&new) {
+            return Err(format!("{file} {why}"));
+        }
+        if avoid.unwritten && drawing_of(path).is_none() {
+            if let mtzy::Found::Ours(c) | mtzy::Found::Damaged { path: c, .. } = mtzy::find(&new) {
+                return Err(format!("{} already exists. Choose another name.", name_of(&c)));
+            }
+        }
+        self.rename_to(path, new)
+    }
+
+    /// The note `path` renamed to `new`, the lists with it; it has its name now and gets none by itself.
+    fn rename_to(&mut self, path: &Path, new: PathBuf) -> Result<Went, String> {
         let unnamed = real(path);
-        rename_with_assets(path, &new, &self.tags)?;
+        let mut told = carry("rename", path, &new, Mode::Move, false, &self.tags)?;
         self.data.unnamed.retain(|u| *u != unnamed);
-        self.renamed(path, &new);
-        self.save().map_err(|e| format!("Couldn't save the sidebar's lists: {e}"))?;
-        Ok(new)
+        told.extend(self.renamed(path, &new).err().map(unlisted));
+        Ok(Went { note: new, told })
     }
 
     /// A file moved or renamed: Recent, Pinned and the list of notes to be named follow it.
-    pub fn renamed(&mut self, old: &Path, new: &Path) {
+    pub fn renamed(&mut self, old: &Path, new: &Path) -> io::Result<()> {
         let (old, new) = (real_lexical(old), real(new));
         for r in &mut self.data.recent {
             if r.path == old {
@@ -312,7 +347,7 @@ impl Library {
                 *p = new.clone();
             }
         }
-        let _ = self.save();
+        self.save()
     }
 
     /// A note made from the sidebar that was never written to, closed: its empty file goes again. Anything else stays.
@@ -334,6 +369,11 @@ impl Library {
         }
         gone
     }
+}
+
+/// What is said when `library.json` could not be written: the lists are right until Notes ends.
+pub fn unlisted(e: io::Error) -> String {
+    format!("Couldn't save the sidebar's lists: {e}")
 }
 
 /// The path with every link and `..` resolved; for one no longer there, its folder resolved.
@@ -446,6 +486,10 @@ fn clean_name(name: &str) -> String {
     s.trim().trim_start_matches('.').trim().to_string()
 }
 
+fn name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 fn stem_of(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -463,13 +507,17 @@ fn numbered(stem: &str, n: usize, ext: &str) -> String {
     }
 }
 
-/// `dir`/`stem.ext`, or `stem 2.ext` and so on: a name that neither a file, an assets folder nor a drawing (`stem.mtzy`) has
-/// (`but`: the file being renamed, whose own name is free).
-fn unique(dir: &Path, stem: &str, ext: &str, but: Option<&Path>) -> PathBuf {
+/// Whether neither a file, an assets folder, a drawing nor a note that is still open has the name of the note `p`.
+fn free(p: &Path, avoid: &Avoid) -> bool {
+    ![p, &assets_of(p), &mtzy::short_of(p), &mtzy::full_of(p)].into_iter().any(is_there) && avoid.held(p).is_none()
+}
+
+/// `dir`/`stem.ext`, or `stem 2.ext` and so on: a name that is `free` (`but`: the file being renamed, whose own name is free).
+fn unique(dir: &Path, stem: &str, ext: &str, but: Option<&Path>, avoid: &Avoid) -> PathBuf {
     let mut n = 1;
     loop {
         let p = dir.join(numbered(stem, n, ext));
-        if Some(p.as_path()) == but || (!p.exists() && !assets_of(&p).exists() && !mtzy::short_of(&p).exists()) {
+        if Some(p.as_path()) == but || free(&p, avoid) {
             return p;
         }
         n += 1;
@@ -481,32 +529,39 @@ pub fn assets_of(note: &Path) -> PathBuf {
     note.with_file_name(format!("{}.assets", stem_of(note)))
 }
 
-/// A rename, or across disks a copy and then the original removed. Tags follow either way: a rename keeps the attribute, a
-/// copy is given the original's tags, and entries in the fallback store move with the file. The file is moved by then, so a
-/// fallback store that cannot be written does not undo it.
+/// A rename. The tags follow: the attribute goes along, and entries in the fallback store move with the file. The file has moved by
+/// then, so a store that cannot be written does not undo it.
 fn move_path(from: &Path, to: &Path, tags: &Tags) -> io::Result<()> {
-    match fs::rename(from, to) {
-        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-            copy_path(from, to, tags)?;
-            if from.is_dir() {
-                fs::remove_dir_all(from)?;
-            } else {
-                fs::remove_file(from)?;
-            }
-        }
-        r => r?,
-    }
+    fs::rename(from, to)?;
     let _ = tags.moved(from, to);
     Ok(())
 }
 
-/// A file or folder copied, with the tags of each file and folder in it.
+/// `copy_path` to a place where nothing is yet, where nothing is left of a copy that did not work out.
+fn copy_whole(from: &Path, to: &Path, tags: &Tags) -> io::Result<()> {
+    if is_there(to) {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    copy_path(from, to, tags).inspect_err(|_| remove(to))
+}
+
+fn is_there(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
+}
+
+fn remove(p: &Path) {
+    let _ = if p.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) };
+}
+
+/// A file or folder copied, with the tags of each file and folder in it. Err names the file in the folder that it was about.
 fn copy_path(from: &Path, to: &Path, tags: &Tags) -> io::Result<()> {
     if from.is_dir() {
         fs::create_dir(to)?;
         for e in fs::read_dir(from)? {
             let e = e?;
-            copy_path(&e.path(), &to.join(e.file_name()), tags)?;
+            let (p, name) = (e.path(), e.file_name());
+            let named = |e: io::Error| if p.is_dir() { e } else { io::Error::new(e.kind(), format!("{}: {e}", name_of(&p))) };
+            copy_path(&p, &to.join(name), tags).map_err(named)?;
         }
     } else {
         fs::copy(from, to)?;
@@ -514,20 +569,158 @@ fn copy_path(from: &Path, to: &Path, tags: &Tags) -> io::Result<()> {
     tags.copy(from, to)
 }
 
-/// A note renamed in its folder, its assets folder and its drawing with it, and the note's links into that folder rewritten.
-fn rename_with_assets(from: &Path, to: &Path, tags: &Tags) -> Result<(), String> {
-    let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    // (the note itself has its new name by then)
-    let partly = |e: io::Error| format!("Couldn't rename all of {name}: {e}");
-    let links = pictures_of(from);
-    let drawing = drawing_of(from);
-    move_path(from, to, tags).map_err(|e| format!("Couldn't rename {name}: {e}"))?;
-    let assets = assets_of(from);
-    if assets.is_dir() {
-        move_path(&assets, &assets_of(to), tags).map_err(partly)?;
+/// Copies that go again when this is dropped, unless they are `kept`.
+struct Made(Vec<PathBuf>);
+
+impl Made {
+    fn kept(mut self) {
+        self.0.clear();
     }
-    carry_drawing(drawing, to, Mode::Move, tags).map_err(partly)?;
-    rewrite(to, from, &links, false)
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|p| remove(p));
+    }
+}
+
+/// A note on its way from `from` to `to` (which no other file is), with what belongs to it: its drawing, its assets folder, and the links
+/// to its pictures.
+struct Carry<'a> {
+    /// What is done, for what is said when it can't be.
+    verb: &'a str,
+    from: &'a Path,
+    to: &'a Path,
+    /// Its text and links, read before it goes.
+    links: Option<(files::Read, Vec<Link>)>,
+    /// Where its drawing is, where it goes, and whether it can be read.
+    drawing: Option<(PathBuf, PathBuf, bool)>,
+    outside: bool,
+    tags: &'a Tags,
+}
+
+/// The note `from` and what belongs to it at their new place: what is told besides. Err (`verb` is what could not be done): nothing has
+/// changed.
+fn carry(verb: &str, from: &Path, to: &Path, mode: Mode, outside: bool, tags: &Tags) -> Result<Vec<String>, String> {
+    let drawing = match drawing_of(from) {
+        Some((old, readable)) => Some((old.clone(), container_for(&old, to)?, readable)),
+        None => None,
+    };
+    let c = Carry { verb, from, to, links: pictures_of(from), drawing, outside, tags };
+    match mode {
+        Mode::Move => match c.rename()? {
+            Some(told) => Ok(told),
+            None => c.copy(mode),
+        },
+        Mode::Copy => c.copy(mode),
+    }
+}
+
+impl Carry<'_> {
+    fn failed(&self, why: impl std::fmt::Display) -> String {
+        format!("Couldn't {} {}: {why}", self.verb, name_of(self.from))
+    }
+
+    /// On the same disk (None: `to` is on another one, and nothing has changed). The drawing goes first, so that no note goes without it;
+    /// once the note is at `to` the rest is done as far as it can be, and what could not be is told.
+    fn rename(&self) -> Result<Option<Vec<String>>, String> {
+        let (from, to, tags) = (self.from, self.to, self.tags);
+        let other_disk = |e: &io::Error| e.kind() == io::ErrorKind::CrossesDevices;
+        let drawing = self.drawing.as_ref().filter(|(old, new, _)| new != old);
+        if let Some((old, new, _)) = drawing {
+            match move_path(old, new, tags) {
+                Err(e) if other_disk(&e) => return Ok(None),
+                r => r.map_err(|e| self.failed(e))?,
+            }
+        }
+        if let Err(e) = move_path(from, to, tags) {
+            if let Some((old, new, _)) = drawing {
+                if move_path(new, old, tags).is_err() {
+                    return Err(format!("{}. Its drawing is in {} now", self.failed(e), new.display()));
+                }
+            }
+            return if other_disk(&e) { Ok(None) } else { Err(self.failed(e)) };
+        }
+        let mut told: Vec<String> = self.name_drawing().into_iter().collect();
+        let (old, new) = (assets_of(from), assets_of(to));
+        let beside = old.parent() == to.parent();
+        // (beside the note its name says where it is)
+        let place = if beside { name_of(&old) } else { old.display().to_string() };
+        let goes = old != new && old.is_dir();
+        let mut came = true;
+        if goes {
+            if let Err(e) = move_path(&old, &new, tags) {
+                came = false;
+                let why = if is_there(&new) { format!("{} already exists", name_of(&new)) } else { e.to_string() };
+                told.push(format!("Its pictures are still in {place}: {why}"));
+            }
+        }
+        match rewrite(to, from, &self.links, self.outside, came) {
+            Ok(missed) => told.extend(missed),
+            Err(e) => {
+                // (back beside the note, where its links still point)
+                let back = goes && came && beside && move_path(&new, &old, tags).is_ok();
+                let place = if back { format!("still in {place}: the") } else { format!("in {}, but the", name_of(&new)) };
+                told.push(format!("Its pictures are {place} links to them couldn't be changed. {e}"));
+            }
+        }
+        Ok(Some(told))
+    }
+
+    /// A copy, or a move to another disk: everything is copied first, and only then does the original go.
+    fn copy(&self, mode: Mode) -> Result<Vec<String>, String> {
+        let (from, to, tags) = (self.from, self.to, self.tags);
+        let (old, new) = (assets_of(from), assets_of(to));
+        // (a folder of that name that was there is somebody else's, and stays whatever happens)
+        let new_is_ours = !is_there(&new);
+        let mut made = Made(vec![]);
+        if let Some((old, new, _)) = &self.drawing {
+            copy_whole(old, new, tags).map_err(|e| self.failed(e))?;
+            // (`name_drawing` may give it the whole name)
+            made.0.extend([new.clone(), mtzy::full_of(to)]);
+        }
+        copy_whole(from, to, tags).map_err(|e| self.failed(e))?;
+        made.0.push(to.to_path_buf());
+        if old.is_dir() {
+            let failed = |e| format!("Couldn't {} {} with its pictures: {e}", self.verb, name_of(from));
+            copy_whole(&old, &new, tags).map_err(failed)?;
+        }
+        if new_is_ours {
+            made.0.push(new);
+        }
+        let mut told: Vec<String> = self.name_drawing().into_iter().collect();
+        let unlinked = |e| self.failed(format!("the links to its pictures couldn't be changed. {e}"));
+        told.extend(rewrite(to, from, &self.links, self.outside, true).map_err(unlinked)?);
+        if mode == Mode::Move {
+            fs::remove_file(from).map_err(|e| self.failed(e))?;
+            let _ = tags.moved(from, to);
+            if let Some((was, now, _)) = &self.drawing {
+                match fs::remove_file(was) {
+                    Ok(()) => _ = tags.moved(was, now),
+                    Err(e) => told.push(format!("Couldn't delete {}, so it's still there, too: {e}", was.display())),
+                }
+            }
+            if old.is_dir() {
+                let _ = fs::remove_dir_all(&old);
+                let _ = tags.moved(&old, &assets_of(to));
+                if old.is_dir() {
+                    told.push(format!("Couldn't delete all of {}, so some of its pictures are still there, too", old.display()));
+                }
+            }
+        }
+        made.kept();
+        Ok(told)
+    }
+
+    /// The drawing, which is at its new place, made to name the note: what is told when it couldn't be.
+    fn name_drawing(&self) -> Option<String> {
+        let (_, new, true) = self.drawing.as_ref()? else { return None };
+        let e = mtzy::retarget(new, self.to).err()?;
+        // (its whole name makes it the note's, whatever its manifest says)
+        let full = mtzy::full_of(self.to);
+        let found = *new == full || move_path(new, &full, self.tags).is_ok();
+        (!found).then(|| format!("Its drawing is in {}, but couldn't be updated: {e}", name_of(new)))
+    }
 }
 
 /// The container of the note at `note` that goes where it goes, and whether it can be read: its own, or one that cannot be
@@ -540,25 +733,15 @@ fn drawing_of(note: &Path) -> Option<(PathBuf, bool)> {
     }
 }
 
-/// A note's container (`drawing_of`, taken before the note moved) moved or copied beside the note now at `to`, renamed with
-/// it (`Name.mtzy`) and its manifest naming the note's new name; a container that cannot be read goes as it is.
-fn carry_drawing(drawing: Option<(PathBuf, bool)>, to: &Path, mode: Mode, tags: &Tags) -> io::Result<()> {
-    let Some((from, readable)) = drawing else { return Ok(()) };
-    let dest = match mtzy::find(to) {
-        mtzy::Found::Missing { create } => create,
-        _ => {
-            let why = "its drawing was left behind because there's already another one with that name";
-            return Err(io::Error::other(why));
-        }
-    };
-    match mode {
-        Mode::Move => move_path(&from, &dest, tags)?,
-        Mode::Copy => copy_path(&from, &dest, tags)?,
+/// Where the container `from` goes with its note, which is to be at `to`: `Name.mtzy`, or `Name.md.mtzy` where another drawing has
+/// that name. Err: another one has that name too.
+fn container_for(from: &Path, to: &Path) -> Result<PathBuf, String> {
+    let (short, full) = (mtzy::short_of(to), mtzy::full_of(to));
+    if is_there(&full) && !same_file(&full, from) {
+        return Err(format!("{} already exists. Choose another name.", name_of(&full)));
     }
-    if readable {
-        mtzy::retarget(&dest, to).map_err(io::Error::other)?;
-    }
-    Ok(())
+    // (the same one when only the note's ending changes)
+    Ok(if !is_there(&short) || same_file(&short, from) { short } else { full })
 }
 
 /// Moves or copies the note `src` into the folder `dest` (made if it is not there): the new path. The name stays, numbered when
@@ -566,41 +749,18 @@ fn carry_drawing(drawing: Option<(PathBuf, bool)>, to: &Path, mode: Mode, tags: 
 /// changed; and a local picture the note links to that would not be found from the new place (for a file from outside the
 /// Notes folder, `outside`: every local picture) is copied into the assets folder and its link rewritten. On a copy the original
 /// and its pictures are not touched; on a move only the note and its assets folder move (pictures elsewhere are copied, as
-/// other files may show them too). The note's tags (and those of its assets) come along.
-pub fn relocate(src: &Path, dest: &Path, mode: Mode, outside: bool, tags: &Tags) -> Result<PathBuf, String> {
-    let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+/// other files may show them too). The note's tags (and those of its assets) come along. Err: nothing has changed.
+pub fn relocate(src: &Path, dest: &Path, mode: Mode, outside: bool, tags: &Tags, avoid: &Avoid) -> Result<Went, String> {
     if !src.is_file() {
-        return Err(format!("Couldn't find {name}"));
+        return Err(format!("Couldn't find {}", name_of(src)));
     }
     if mode == Mode::Move && src.parent().map(real) == Some(real(dest)) {
-        return Ok(src.to_path_buf());
+        return Ok(Went { note: src.to_path_buf(), told: vec![] });
     }
     fs::create_dir_all(dest).map_err(|e| format!("Couldn't create {}: {e}", dest.display()))?;
-    let target = unique(dest, &stem_of(src), &ext_of(src), None);
-    let links = pictures_of(src);
-    let verb = if mode == Mode::Move { "move" } else { "copy" };
-    let failed = |e: io::Error| format!("Couldn't {verb} {name}: {e}");
-    // (the note itself is there by then)
-    let partly = |e: io::Error| format!("Couldn't {verb} all of {name}: {e}");
-    let assets = assets_of(src);
-    let drawing = drawing_of(src);
-    match mode {
-        Mode::Move => {
-            move_path(src, &target, tags).map_err(failed)?;
-            if assets.is_dir() {
-                move_path(&assets, &assets_of(&target), tags).map_err(partly)?;
-            }
-        }
-        Mode::Copy => {
-            copy_path(src, &target, tags).map_err(failed)?;
-            if assets.is_dir() {
-                copy_path(&assets, &assets_of(&target), tags).map_err(partly)?;
-            }
-        }
-    }
-    carry_drawing(drawing, &target, mode, tags).map_err(partly)?;
-    rewrite(&target, src, &links, outside)?;
-    Ok(target)
+    let target = unique(dest, &stem_of(src), &ext_of(src), None, avoid);
+    let told = carry(if mode == Mode::Move { "move" } else { "copy" }, src, &target, mode, outside, tags)?;
+    Ok(Went { note: target, told })
 }
 
 /// A picture link in a note: where its address is in the text, the address, and the file it pointed to before the note moved.
@@ -643,19 +803,22 @@ fn tidy(p: &Path) -> PathBuf {
 }
 
 /// After `src` was moved or copied to `note`: the picture links that would no longer find their picture rewritten (see
-/// `relocate`), the pictures copied into the note's assets folder, and the note written only if a link changed.
-fn rewrite(note: &Path, src: &Path, read: &Option<(files::Read, Vec<Link>)>, outside: bool) -> Result<(), String> {
-    let Some((r, links)) = read else { return Ok(()) };
+/// `relocate`), the pictures copied into the note's assets folder, and the note written only if a link changed. `came`: its assets folder
+/// came along; one that did not is a place like any other. A picture that cannot be copied keeps its link (the first, and why, is the
+/// answer). Err: the note could not be written, and its links are as they were.
+fn rewrite(note: &Path, src: &Path, read: &Option<(files::Read, Vec<Link>)>, outside: bool, came: bool) -> Result<Option<String>, String> {
+    let Some((r, links)) = read else { return Ok(None) };
     let (old_assets, new_assets) = (tidy(&assets_of(src)), assets_of(note));
     let new_dir = note.parent();
     let mut text = r.text.clone();
     let mut copied: Vec<(PathBuf, String)> = vec![];
+    let mut missed = None;
     // from the end, so the places of the links before stay right
     for l in links.iter().rev() {
         let Some(file) = &l.file else { continue };
         let file = tidy(file);
         let from_here = local_target(new_dir, &l.raw).map(|p| tidy(&p));
-        let new_link = if let Ok(rest) = file.strip_prefix(&old_assets) {
+        let new_link = if let Some(rest) = file.strip_prefix(&old_assets).ok().filter(|_| came) {
             // in the note's own assets folder, which came along
             let moved = new_assets.join(rest);
             if from_here.as_deref() == Some(moved.as_path()) {
@@ -669,15 +832,16 @@ fn rewrite(note: &Path, src: &Path, read: &Option<(files::Read, Vec<Link>)>, out
             }
             let name = match copied.iter().find(|(p, _)| *p == file) {
                 Some((_, n)) => n.clone(),
-                None => {
-                    fs::create_dir_all(&new_assets).map_err(|e| format!("Couldn't create {}: {e}", new_assets.display()))?;
-                    let (stem, ext) = (stem_of(&file), ext_of(&file));
-                    let to = unique_plain(&new_assets, &stem, &ext);
-                    fs::copy(&file, &to).map_err(|e| format!("Couldn't copy {}: {e}", file.display()))?;
-                    let n = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    copied.push((file.clone(), n.clone()));
-                    n
-                }
+                None => match bring(&file, &new_assets) {
+                    Ok(n) => {
+                        copied.push((file.clone(), n.clone()));
+                        n
+                    }
+                    Err(e) => {
+                        missed.get_or_insert_with(|| format!("Couldn't copy {}: {e}", file.display()));
+                        continue;
+                    }
+                },
             };
             relative_link(&new_assets, Path::new(&name))
         };
@@ -686,12 +850,24 @@ fn rewrite(note: &Path, src: &Path, read: &Option<(files::Read, Vec<Link>)>, out
     if text != r.text {
         files::write(note, &text, r.crlf, r.bom)?;
     }
-    Ok(())
+    Ok(missed)
+}
+
+/// A picture copied into a note's assets folder (made if it is not there): its name there.
+fn bring(picture: &Path, assets: &Path) -> io::Result<String> {
+    fs::create_dir_all(assets)?;
+    let to = unique_plain(assets, &stem_of(picture), &ext_of(picture));
+    fs::copy(picture, &to).inspect_err(|_| {
+        let _ = fs::remove_file(&to);
+        // (goes only when nothing is in it)
+        let _ = fs::remove_dir(assets);
+    })?;
+    Ok(name_of(&to))
 }
 
 /// `dir`/`stem.ext`, or `stem 2.ext` and so on, the first that is not there.
 fn unique_plain(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    (1..).map(|n| dir.join(numbered(stem, n, ext))).find(|p| !p.exists()).unwrap_or_else(|| dir.join(stem))
+    (1..).map(|n| dir.join(numbered(stem, n, ext))).find(|p| !is_there(p)).unwrap_or_else(|| dir.join(stem))
 }
 
 /// The link from a note to `rest` in its assets folder: `Name.assets/rest`, with what a link cannot hold as is percent-encoded.
@@ -807,6 +983,9 @@ mod tests {
     use super::*;
     use crate::cache::tests::Scratch;
 
+    /// No other note is open.
+    const FREE: Avoid = Avoid { held: vec![], unwritten: false };
+
     fn lib(d: &Scratch) -> Library {
         let store = d.store();
         Library::load(store.dir(), d.0.join("Notes"), Tags::at(d.0.join("tags")))
@@ -881,17 +1060,17 @@ mod tests {
         let p = l.new_note(None).unwrap();
         assert!(p.is_file() && p.extension().unwrap() == "md" && p.parent() == Some(l.root.as_path()));
         assert!(l.is_unnamed(&p));
-        assert_eq!(l.name_from(&p, "").unwrap(), None, "no first line yet: it keeps its name");
-        let named = l.name_from(&p, "# Shopping list\nmilk\n").unwrap().unwrap();
+        assert_eq!(l.name_from(&p, "", &FREE).unwrap(), None, "no first line yet: it keeps its name");
+        let named = l.name_from(&p, "# Shopping list\nmilk\n", &FREE).unwrap().unwrap().note;
         assert_eq!(named, l.root.join("Shopping list.md"));
         assert!(!p.exists() && named.is_file());
-        assert_eq!(l.name_from(&named, "Something else\n").unwrap(), None, "named once only");
+        assert_eq!(l.name_from(&named, "Something else\n", &FREE).unwrap(), None, "named once only");
         // a second one with the same first line is numbered
         let q = l.new_note(None).unwrap();
-        assert_eq!(l.name_from(&q, "Shopping list\n").unwrap().unwrap(), l.root.join("Shopping list 2.md"));
+        assert_eq!(l.name_from(&q, "Shopping list\n", &FREE).unwrap().unwrap().note, l.root.join("Shopping list 2.md"));
         // a user's rename is never over another file
-        assert!(l.rename(&named, "Shopping list 2").is_err());
-        assert_eq!(l.rename(&named, "Groceries").unwrap(), l.root.join("Groceries.md"));
+        assert!(l.rename(&named, "Shopping list 2", &FREE).is_err());
+        assert_eq!(l.rename(&named, "Groceries", &FREE).unwrap().note, l.root.join("Groceries.md"));
     }
 
     #[test]
@@ -942,19 +1121,19 @@ mod tests {
             let p = l.new_note(None).unwrap();
             std::fs::write(&p, "# Plan\n").unwrap();
             t.set(&p, &["Red".into(), "Trip".into()]).unwrap();
-            let named = l.name_from(&p, "# Plan\n").unwrap().unwrap();
+            let named = l.name_from(&p, "# Plan\n", &FREE).unwrap().unwrap().note;
             assert_eq!(t.get(&named).unwrap(), ["Red", "Trip"], "named from its first line");
             std::fs::create_dir(assets_of(&named)).unwrap();
             let pic = assets_of(&named).join("map.png");
             std::fs::write(&pic, "png").unwrap();
             t.set(&pic, &["Green".into()]).unwrap();
 
-            let renamed = l.rename(&named, "Holiday").unwrap();
+            let renamed = l.rename(&named, "Holiday", &FREE).unwrap().note;
             assert_eq!(t.get(&renamed).unwrap(), ["Red", "Trip"], "renamed");
-            let moved = relocate(&renamed, &work, Mode::Move, false, &t).unwrap();
+            let moved = relocate(&renamed, &work, Mode::Move, false, &t, &FREE).unwrap().note;
             assert_eq!(t.get(&moved).unwrap(), ["Red", "Trip"], "moved");
             assert_eq!(t.get(&assets_of(&moved).join("map.png")).unwrap(), ["Green"], "its picture too");
-            let copy = relocate(&moved, &l.root, Mode::Copy, false, &t).unwrap();
+            let copy = relocate(&moved, &l.root, Mode::Copy, false, &t, &FREE).unwrap().note;
             assert_eq!(t.get(&copy).unwrap(), ["Red", "Trip"], "the copy");
             assert_eq!(t.get(&assets_of(&copy).join("map.png")).unwrap(), ["Green"]);
             assert_eq!(t.get(&moved).unwrap(), ["Red", "Trip"], "and the original");
@@ -978,32 +1157,282 @@ mod tests {
         std::fs::write(&note, text).unwrap();
         mtzy::write(&mtzy::short_of(&note), &note, &mut mtzy::tests::drawn(text, false), text, 1).unwrap();
         std::fs::write(work.join("Trip plan.md"), "another\n").unwrap();
-        let moved = relocate(&note, &work, Mode::Move, false, &l.tags).unwrap();
+        let moved = relocate(&note, &work, Mode::Move, false, &l.tags, &FREE).unwrap().note;
         assert_eq!(moved, work.join("Trip plan 2.md"));
         assert!(!mtzy::short_of(&note).exists(), "nothing left behind");
         assert_eq!(mtzy::find(&moved), mtzy::Found::Ours(work.join("Trip plan 2.mtzy")));
         assert_eq!(mtzy::manifest(&work.join("Trip plan 2.mtzy")).unwrap().text, "Trip plan 2.md");
         assert_eq!(mtzy::read(&work.join("Trip plan 2.mtzy"), &moved).unwrap().ink.strokes.len(), 1);
         assert!(matches!(mtzy::find(&work.join("Trip plan.md")), mtzy::Found::Missing { .. }), "the other one has none");
-        let copy = relocate(&moved, &l.root, Mode::Copy, false, &l.tags).unwrap();
+        let copy = relocate(&moved, &l.root, Mode::Copy, false, &l.tags, &FREE).unwrap().note;
         assert_eq!(mtzy::find(&copy), mtzy::Found::Ours(l.root.join("Trip plan 2.mtzy")));
         assert_eq!(mtzy::find(&moved), mtzy::Found::Ours(work.join("Trip plan 2.mtzy")), "the original keeps its own");
-        let renamed = l.rename(&copy, "Holiday").unwrap();
+        let renamed = l.rename(&copy, "Holiday", &FREE).unwrap().note;
         assert_eq!(mtzy::find(&renamed), mtzy::Found::Ours(l.root.join("Holiday.mtzy")));
         assert_eq!(mtzy::manifest(&l.root.join("Holiday.mtzy")).unwrap().text, "Holiday.md");
         assert_eq!(std::fs::read_to_string(&renamed).unwrap(), text, "the text itself untouched");
         // a damaged one goes as it is
         std::fs::write(l.root.join("Holiday.mtzy"), b"damaged").unwrap();
-        let back = l.rename(&renamed, "Away").unwrap();
+        l.rename(&renamed, "Away", &FREE).unwrap();
         assert_eq!(std::fs::read(l.root.join("Away.mtzy")).unwrap(), b"damaged");
         // a new note's name is never one whose container is there
         std::fs::write(l.root.join("Untitled.mtzy"), b"x").unwrap();
-        assert_eq!(l.new_note(None).unwrap(), l.root.join("Untitled 2.md"));
-        // the note has its new name, only its drawing could not follow
-        std::fs::write(l.root.join("Beach.mtzy"), b"x").unwrap();
-        let e = l.rename(&back, "Beach").unwrap_err();
-        assert!(e.starts_with("Couldn't rename all of Away.md: its drawing was left behind"), "{e}");
-        assert!(l.root.join("Beach.md").is_file() && l.root.join("Away.mtzy").is_file());
+        std::fs::write(l.root.join("Untitled 2.md.mtzy"), b"x").unwrap();
+        assert_eq!(l.new_note(None).unwrap(), l.root.join("Untitled 3.md"));
+    }
+
+    /// A drawing stays with its note whatever is in its way: beside another drawing of the new name it takes the note's whole name; beside
+    /// one that has that too, nothing is renamed; and one that can't be made to name the note is found by the whole name as well.
+    #[test]
+    fn no_note_is_renamed_without_its_drawing() {
+        let d = Scratch::new("lib-mtzy-taken");
+        let mut l = lib(&d);
+        std::fs::create_dir_all(&l.root).unwrap();
+        let (text, at) = ("# Away\n\nDay one.\n", |n: &str| d.0.join("Notes").join(n));
+        let put = |name: &str| {
+            std::fs::write(at(name), text).unwrap();
+            mtzy::write(&mtzy::short_of(&at(name)), &at(name), &mut mtzy::tests::drawn(text, false), text, 1).unwrap();
+        };
+        put("Away.md");
+        // (one whose note is gone, which names the new name, and one that can't be read)
+        put("Beach.md");
+        std::fs::remove_file(at("Beach.md")).unwrap();
+        std::fs::write(at("Coast.mtzy"), b"damaged").unwrap();
+        let other = std::fs::read(at("Beach.mtzy")).unwrap();
+        l.opened(&at("Away.md"), 1).unwrap();
+        for (from, to) in [("Away.md", "Beach"), ("Beach.md", "Coast")] {
+            let went = l.rename(&at(from), to, &FREE).unwrap();
+            assert_eq!(went, Went { note: at(&format!("{to}.md")), told: vec![] });
+            assert_eq!(mtzy::find(&went.note), mtzy::Found::Ours(at(&format!("{to}.md.mtzy"))));
+            assert_eq!(l.data.recent[0].path, real(&went.note));
+        }
+        assert_eq!(std::fs::read(at("Beach.mtzy")).unwrap(), other, "the others are as they were");
+        assert_eq!(std::fs::read(at("Coast.mtzy")).unwrap(), b"damaged");
+
+        // both names taken: nothing is renamed
+        std::fs::write(at("Dunes.mtzy"), b"damaged").unwrap();
+        std::fs::write(at("Dunes.md.mtzy"), b"damaged").unwrap();
+        assert_eq!(l.rename(&at("Coast.md"), "Dunes", &FREE).unwrap_err(), "Dunes.md.mtzy already exists. Choose another name.");
+        assert!(at("Coast.md").is_file() && at("Coast.md.mtzy").is_file() && !at("Dunes.md").exists());
+        assert_eq!(l.data.recent[0].path, real(&at("Coast.md")));
+
+        // the note can't go (its file was deleted meanwhile): its drawing is back
+        put("Lost.md");
+        std::fs::remove_file(at("Lost.md")).unwrap();
+        assert!(l.rename(&at("Lost.md"), "Found", &FREE).unwrap_err().starts_with("Couldn't rename Lost.md: "));
+        assert!(at("Lost.mtzy").is_file() && !at("Found.mtzy").exists());
+
+        // a link that leads nowhere has its name, too
+        std::os::unix::fs::symlink("nothing", at("Away.md")).unwrap();
+        assert_eq!(l.rename(&at("Coast.md"), "Away", &FREE).unwrap_err(), "Away.md already exists. Choose another name.");
+
+        // only its ending changes: the drawing has its name already
+        put("Trip.md");
+        let trip = l.rename(&at("Trip.md"), "Trip.txt", &FREE).unwrap();
+        assert_eq!((trip.told.len(), mtzy::find(&trip.note)), (0, mtzy::Found::Ours(at("Trip.mtzy"))));
+        assert_eq!(mtzy::manifest(&at("Trip.mtzy")).unwrap().text, "Trip.txt");
+
+        // its manifest can't be written (a folder is where the new copy would be made)
+        std::fs::create_dir(at(&format!(".East.mtzy.notes-{}.tmp", std::process::id()))).unwrap();
+        let east = l.rename(&at("Coast.md"), "East", &FREE).unwrap();
+        assert_eq!((east.told.len(), mtzy::find(&east.note)), (0, mtzy::Found::Ours(at("East.md.mtzy"))));
+    }
+
+    /// Pictures that can't follow a rename: the note has its new name and so have the lists, its links still find the pictures where they
+    /// are, and the person is told where. Once nothing is in the way, the note goes back to them and takes them along.
+    #[test]
+    fn a_rename_whose_pictures_stay_behind_is_a_rename() {
+        for by_first_line in [false, true] {
+            let d = Scratch::new("lib-assets-stay");
+            let mut l = lib(&d);
+            let note = l.new_note(None).unwrap();
+            let at = |n: &str| d.0.join("Notes").join(n);
+            let text = "# Beach\n![map](Untitled.assets/map.png)\n";
+            std::fs::write(&note, text).unwrap();
+            std::fs::create_dir(at("Untitled.assets")).unwrap();
+            std::fs::write(at("Untitled.assets/map.png"), "map").unwrap();
+            l.opened(&note, 1).unwrap();
+            l.pin(&note, true).unwrap();
+            let went = if by_first_line {
+                // (a name that is taken is not chosen by itself)
+                l.name_from(&note, text, &FREE).unwrap().unwrap()
+            } else {
+                std::fs::create_dir(at("Beach.assets")).unwrap();
+                std::fs::write(at("Beach.assets/other.png"), "other").unwrap();
+                l.rename(&note, "Beach", &FREE).unwrap()
+            };
+            let beach = at("Beach.md");
+            assert_eq!(went.note, beach);
+            assert!(beach.is_file() && !note.exists() && !l.is_unnamed(&beach));
+            for l in [&l, &lib(&d)] {
+                assert_eq!((&l.data.recent[0].path, &l.data.pins[0], l.data.unnamed.len()), (&real(&beach), &real(&beach), 0));
+            }
+            assert_eq!(picture_files(&beach).len(), 1, "the picture is found");
+            if by_first_line {
+                assert!(went.told.is_empty() && at("Beach.assets/map.png").is_file());
+                continue;
+            }
+            assert_eq!(went.told, ["Its pictures are still in Untitled.assets: Beach.assets already exists"]);
+            assert_eq!(std::fs::read_to_string(&beach).unwrap(), text);
+            assert_eq!(std::fs::read(at("Beach.assets/other.png")).unwrap(), b"other");
+
+            std::fs::remove_dir_all(at("Beach.assets")).unwrap();
+            let back = l.rename(&beach, "Untitled", &FREE).unwrap();
+            let again = l.rename(&back.note, "Beach", &FREE).unwrap();
+            assert!(back.told.is_empty() && again.told.is_empty());
+            assert!(at("Beach.assets/map.png").is_file() && !at("Untitled.assets").exists());
+            assert_eq!(picture_files(&beach), [at("Beach.assets/map.png")]);
+        }
+    }
+
+    /// The lists can't be saved: a note is renamed, named from its first line and made all the same, and it is said.
+    #[test]
+    fn a_rename_counts_when_the_lists_cant_be_saved() {
+        let d = Scratch::new("lib-unsaved");
+        let mut l = lib(&d);
+        std::fs::create_dir_all(l.dir.join(FILE)).unwrap();
+        let note = l.new_note(None).unwrap();
+        for (k, new) in ["Plan.md", "Trip.md"].into_iter().enumerate() {
+            let old = [&note, &l.root.join("Plan.md")][k].clone();
+            let went = if k == 0 { l.name_from(&old, "Plan\n", &FREE).unwrap().unwrap() } else { l.rename(&old, "Trip", &FREE).unwrap() };
+            assert_eq!(went.note, l.root.join(new));
+            assert!(went.note.is_file() && went.told[0].starts_with("Couldn't save the sidebar's lists: "), "{:?}", went.told);
+        }
+        assert!(l.data.unnamed.is_empty());
+    }
+
+    /// A name that is held is not given, nor one that a link to nothing has: Rename says why, and a move or a first line takes the next
+    /// number.
+    #[test]
+    fn a_held_name_is_not_given() {
+        let d = Scratch::new("lib-held");
+        let mut l = lib(&d);
+        let work = l.new_folder(&l.root, "Work").unwrap();
+        let note = l.new_note(None).unwrap();
+        let held = [l.root.join("Beach.md"), work.join("Beach 3.md")].map(|p| (real(&p), "is taken."));
+        let avoid = Avoid { held: held.to_vec(), unwritten: false };
+        assert_eq!(l.rename(&note, "Beach", &avoid).unwrap_err(), "Beach.md is taken.");
+        std::os::unix::fs::symlink("nothing", l.root.join("Beach 2.md")).unwrap();
+        let named = l.name_from(&note, "Beach\n", &avoid).unwrap().unwrap().note;
+        assert_eq!(named, l.root.join("Beach 3.md"));
+        assert_eq!(relocate(&named, &work, Mode::Move, false, &l.tags, &avoid).unwrap().note, work.join("Beach 3 2.md"));
+    }
+
+    /// Nothing can be written to a note's file: a folder is where its new copy would be made.
+    fn full(note: &Path) {
+        std::fs::create_dir(note.with_file_name(format!(".{}.notes-{}.tmp", name_of(note), std::process::id()))).unwrap();
+    }
+
+    /// A renamed note whose links can't be written has its pictures where the links point, and takes them along once it can.
+    #[test]
+    fn pictures_stay_where_the_links_find_them() {
+        let d = Scratch::new("lib-links-stay");
+        let mut l = lib(&d);
+        let at = |n: &str| d.0.join("Notes").join(n);
+        std::fs::create_dir_all(at("Away.assets")).unwrap();
+        std::fs::write(at("Away.assets/map.png"), "map").unwrap();
+        std::fs::write(at("Away.md"), "![map](Away.assets/map.png)\n").unwrap();
+        full(&at("Beach.md"));
+        let went = l.rename(&at("Away.md"), "Beach", &FREE).unwrap();
+        let said = "Its pictures are still in Away.assets: the links to them couldn't be changed. Couldn't save Beach.md: ";
+        assert!(went.told.len() == 1 && went.told[0].starts_with(said), "{:?}", went.told);
+        assert_eq!(picture_files(&went.note), [at("Away.assets/map.png")]);
+        let back = l.rename(&went.note, "Away", &FREE).unwrap();
+        let coast = l.rename(&back.note, "Coast", &FREE).unwrap();
+        assert!(back.told.is_empty() && coast.told.is_empty());
+        assert_eq!(picture_files(&coast.note), [at("Coast.assets/map.png")]);
+    }
+
+    /// A picture elsewhere that can't be copied is told, its link stays, and no empty folder is left for it.
+    #[test]
+    fn a_linked_picture_that_cant_be_copied_is_told() {
+        let d = Scratch::new("lib-unread");
+        let l = lib(&d);
+        let (note, picture) = (d.0.join("Trip.md"), d.0.join("map.png"));
+        std::fs::write(&note, "![map](map.png)\n").unwrap();
+        std::fs::write(&picture, "map").unwrap();
+        mode(&picture, 0o000);
+        if std::fs::read(&picture).is_ok() {
+            eprintln!("everything may be read here; skipped");
+            return;
+        }
+        let went = relocate(&note, &l.root, Mode::Copy, true, &l.tags, &FREE).unwrap();
+        assert!(went.told.len() == 1 && went.told[0].starts_with(&format!("Couldn't copy {}: ", picture.display())), "{:?}", went.told);
+        assert_eq!(std::fs::read_to_string(&went.note).unwrap(), "![map](map.png)\n");
+        assert_eq!(names_in(&l.root), ["Trip.md"]);
+    }
+
+    fn mode(p: &Path, mode: u32) {
+        std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| name_of(&e.unwrap().path())).collect();
+        names.sort();
+        names
+    }
+
+    /// To another disk a note goes with its drawing and all of its pictures or not at all: whatever goes wrong on the way, everything is
+    /// where it was and nothing is left over there. (/dev/shm is another disk than the temporary folder nearly everywhere.)
+    #[test]
+    fn a_note_goes_to_another_disk_whole_or_not_at_all() {
+        let d = Scratch::new("lib-disks");
+        let far = Scratch(Path::new("/dev/shm").join(format!("saga-lib-disks-{}", std::process::id())));
+        if std::fs::create_dir(&far.0).is_err() || disk_of(&far.0) == disk_of(&d.0) {
+            eprintln!("no second disk; skipped");
+            return;
+        }
+        let l = lib(&d);
+        let home = d.0.join("home");
+        let (text, note) = ("# Trip\n\n![map](Trip.assets/map.png)\n", home.join("Trip.md"));
+        std::fs::create_dir_all(assets_of(&note)).unwrap();
+        std::fs::write(&note, text).unwrap();
+        std::fs::write(assets_of(&note).join("map.png"), "map").unwrap();
+        mtzy::write(&mtzy::short_of(&note), &note, &mut mtzy::tests::drawn(text, false), text, 1).unwrap();
+        let go = |mode| relocate(&note, &far.0, mode, false, &l.tags, &FREE);
+        let stayed = |said: Result<Went, String>, why: &str, there: &[&str]| {
+            let said = said.unwrap_err();
+            assert!(said.starts_with(why), "{said}");
+            assert_eq!(names_in(&home), ["Trip.assets", "Trip.md", "Trip.mtzy"]);
+            assert_eq!((std::fs::read_to_string(&note).unwrap().as_str(), picture_files(&note).len()), (text, 1));
+            assert_eq!(mtzy::manifest(&mtzy::short_of(&note)).unwrap().text, "Trip.md");
+            assert_eq!(names_in(&far.0), there);
+        };
+
+        // a picture can't be copied (a link to nothing)
+        let gone = assets_of(&note).join("gone.png");
+        std::os::unix::fs::symlink("nothing", &gone).unwrap();
+        stayed(go(Mode::Move), "Couldn't move Trip.md with its pictures: gone.png: ", &[]);
+        stayed(go(Mode::Copy), "Couldn't copy Trip.md with its pictures: gone.png: ", &[]);
+        std::fs::remove_file(&gone).unwrap();
+        // the original can't be deleted
+        mode(&home, 0o555);
+        if std::fs::write(home.join("try"), "").is_err() {
+            stayed(go(Mode::Move), "Couldn't move Trip.md: ", &[]);
+        }
+        mode(&home, 0o755);
+        let _ = std::fs::remove_file(home.join("try"));
+        // under another name, and neither the drawing's manifest nor the links can be changed
+        std::fs::write(far.0.join("Trip.md"), "another").unwrap();
+        full(&far.0.join("Trip 2.md"));
+        full(&far.0.join("Trip 2.mtzy"));
+        let there = names_in(&far.0);
+        let there: Vec<&str> = there.iter().map(String::as_str).collect();
+        stayed(go(Mode::Move), "Couldn't move Trip.md: the links to its pictures couldn't be changed. Couldn't save Trip 2.md: ", &there);
+
+        for dir in &there[..2] {
+            std::fs::remove_dir(far.0.join(dir)).unwrap();
+        }
+        let went = go(Mode::Move).unwrap();
+        assert_eq!(went, Went { note: far.0.join("Trip 2.md"), told: vec![] });
+        assert_eq!(picture_files(&went.note), [far.0.join("Trip 2.assets/map.png")]);
+        assert_eq!(mtzy::manifest(&far.0.join("Trip 2.mtzy")).unwrap().text, "Trip 2.md");
+        assert_eq!(names_in(&home), [""; 0]);
+    }
+
+    /// The disk a file is on.
+    fn disk_of(p: &Path) -> u64 {
+        std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(p).unwrap())
     }
 
     #[test]
@@ -1034,7 +1463,7 @@ mod tests {
         assert_eq!(picture_files(&readme).len(), 4);
 
         let dest = l.root.join("Work");
-        let copy = relocate(&readme, &dest, Mode::Copy, true, &l.tags).unwrap();
+        let copy = relocate(&readme, &dest, Mode::Copy, true, &l.tags, &FREE).unwrap().note;
         assert_eq!(copy, dest.join("README.md"));
         assert_eq!(std::fs::read_to_string(&readme).unwrap(), text, "the original is untouched");
         assert!(repo.join("docs/shot.png").is_file() && repo.join("README.assets/own.png").is_file());
@@ -1054,7 +1483,7 @@ mod tests {
         let other = l.root.join("Other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("README.md"), "another").unwrap();
-        let moved = relocate(&copy, &other, Mode::Move, false, &l.tags).unwrap();
+        let moved = relocate(&copy, &other, Mode::Move, false, &l.tags, &FREE).unwrap().note;
         assert_eq!(moved, other.join("README 2.md"));
         assert!(!copy.exists() && !dest.join("README.assets").exists());
         assert!(other.join("README 2.assets/own.png").is_file());

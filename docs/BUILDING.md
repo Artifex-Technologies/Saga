@@ -32,7 +32,8 @@ pins made before the move keep working.
 - `clean`: CR LF, lone CR and the Unicode separators made newlines, control characters and a byte order mark dropped, letters,
   emoji and joiners kept; paste events cleaned and pictures dropped.
 - `files`: line ends and a byte order mark come back on save; a tagged note keeps its tags (and any other `user.` attribute)
-  after a save, and on a disk without attributes (forced) its tags in the fallback store; folders, binary and non-UTF-8 files are not opened; an untitled
+  after a save, and on a disk without attributes (forced) its tags in the fallback store; the file chooser opens with the pictures a
+  page takes shown for "Picture…", and with text and Markdown for everything else; folders, binary and non-UTF-8 files are not opened; an untitled
   tab is offered under its title.
 - `find`: matches in either case counted in characters and bytes, Unicode letters (a letter whose capital is two letters
   matches only itself), an empty query finding nothing, overlapping matches counted once from the left, next and previous
@@ -75,11 +76,16 @@ pins made before the move keep working.
   original and its pictures untouched), and a move inside the Notes folder that has to number the name renames the assets folder
   and the links with it; a note's `.mtzy` moves with it into a folder that has one of its name (numbered with it, its manifest
   naming the new name), a copy gets its own and the original keeps its, Rename renames it, a damaged one goes along untouched, and
-  a new note never takes a name whose `.mtzy` is there; a tagged note keeps its tags when named from its first line, renamed,
+  a new note never takes a name whose `.mtzy` is there; renamed to a name that another drawing has, a note's drawing takes its whole
+  name (`Name.md.mtzy`), and where that is taken too, or the note itself can't go, nothing is renamed; where an assets folder that
+  can't follow a rename stayed is told, the lists have the new name, the links still find the pictures (also when the links are what
+  can't be written), and the folder follows once it can; to another disk (/dev/shm) a note goes with all it has or not at all, whatever
+  fails on the way; the name of a note still open is not given; a list that can't be saved stops no rename; a tagged note keeps its tags when named from its first line, renamed,
   moved and copied (the copy has them too, and so do its pictures), with the attribute and with the fallback store (forced).
 - The sidebar: New note writes its text without a save key and names it once; a file outside the Notes folder still waits for
   Ctrl+S; a move from outside asks (the question names where the file lives) and Cancel and Copy instead leave the original,
-  Move takes it and its tab follows; inside the Notes folder a move does not ask; Clear all history asks first; every sidebar
+  Move takes it and its tab follows; inside the Notes folder a move does not ask; a rename that leaves pictures behind is shown in
+  the tab, Recent, Pinned and the folder's list, and what is typed next goes into the renamed file; Clear all history asks first; every sidebar
   control has a name for screen readers; Search finds by text; Ctrl+Shift+L hides it and that is remembered. Tags: a tag set
   from the sidebar is in the file's attribute in the known spelling; Tags lists the tags of the Notes folder's and Recent's
   notes with their counts (a tagged file elsewhere that was never opened is not listed), a click lists the notes, a row names
@@ -139,7 +145,10 @@ pins made before the move keep working.
   toolbar shows the Eraser and the page does not move for it; a pen that goes in the middle of a stroke leaves it there; its
   mark shows over the page only; the first stroke after the window was moved by its title strip is drawn. A page full of shading
   is there in the first frame and by its pictures after a few more, and then nothing is drawn any more. The window goes on while a
-  drawing is written, and what is drawn meanwhile is in the next write; a stroke under the pen is kept when Draw is switched off,
+  drawing is written, and what is drawn meanwhile is in the next write; a note renamed to the name of another drawing keeps its own,
+  and the other one is not written over (one with nothing on its page shows the other; one whose drawing is still to be written is not
+  renamed); a note doesn't get the name of one that is still open, was just closed or has a drawing still to be written; "Picture…"
+  asks for pictures and names a chosen file that isn't one; a stroke under the pen is kept when Draw is switched off,
   the note is closed or Notes ends; a folder gone for a while and a note renamed while its drawing is written lose nothing; SIGTERM
   and SIGHUP write the last stroke, with a window that hangs too. Lines as wide as the world, shapes of 100,000 corners, giant
   labels and pictures and places beyond any page leave the window usable, and are written again as they were. Every drawing control is

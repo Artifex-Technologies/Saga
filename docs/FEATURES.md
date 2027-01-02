@@ -144,7 +144,8 @@ Markdown; a `.txt` that has a drawing opens on its page.
   **Ruler**: a ruler on the page to move by its middle and turn by its knob (it settles at level and every 45°); a stroke begun
   just outside its edge runs along that edge. **Undo** and **Redo** (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y on the page) step through
   the ink; in both views they are the text's while the text has the keyboard. **Paper**: blank, grid or dots, per page.
-- **Pictures** (Picture…, a picture file dropped on the page, or a picture pasted, while drawing) are copied into the note's
+- **Pictures** (Picture…, whose file chooser opens with pictures shown, a picture file dropped on the page, or a picture pasted,
+  while drawing) are copied into the note's
   `.mtzy` and put on the page in line, under the block they were put on. Right-click one for its place: in line, wrapped with
   the text on its right or its left, behind the text, or in front of it; or to delete it. With the Lasso tool it is dragged to
   another place and resized by its corners. Pictures linked in the Markdown text itself stay in its `Name.assets` folder, as
@@ -169,7 +170,9 @@ Markdown; a `.txt` that has a drawing opens on its page.
   drawing could not be read and why, and that note cannot be drawn on, so the file is never written over. Moving the note in
   Notes takes such a file along as it is.
 - **Moving and renaming** a note in Notes (the sidebar's Move, Copy and Rename, and the naming of a new note from its first
-  line) take its `.mtzy` along and rename it with the note.
+  line) take its `.mtzy` along and rename it with the note. Where another drawing has the new name already (`Beach.mtzy`, when I
+  rename a note to `Beach.md`), the note's becomes `Beach.md.mtzy` and the other one is left alone. A note is never renamed or moved
+  without its drawing: if the drawing can't go, the note stays, too, and the status bar says why.
 
 **Light.** Nothing is drawn while nothing changes; the only wait is while the pen is held still at the end of a stroke (to
 straighten it). Each finished stroke is turned into triangles once, kept by the stroke, the scale and the text colour, and
@@ -214,6 +217,13 @@ started with a file (a double-click in Minos, `saga FILE`) it opens as the plain
   `Name.assets` folder (its pictures) and its drawing (`Name.mtzy`) move or are copied with it; a file from outside also brings
   the local pictures it links to into that folder, and the links in the moved or copied note are rewritten to them (on Copy the
   original is untouched).
+  If the `Name.assets` folder can't follow a rename (another folder has its new name, or the disk is full), the note has its new name
+  all the same, the pictures it shows are still found, and the status bar says where the folder stayed and why. Once nothing is in
+  the way, renaming the note back and then again takes the folder along. To another disk a note goes whole or not at all: if its
+  drawing or its folder can't be copied, everything stays where it was, and the status bar says why. A picture from elsewhere that
+  can't be copied keeps its link and is named.
+  A note doesn't get the name of one that is still open in another tab though its file is gone: their drawings would be written over
+  each other. Rename says so, and a move or a first line takes the next number.
   The note's tab, Recent and Pinned follow a move, and its tags (and those of its pictures) follow a move, a rename and a
   copy.
 

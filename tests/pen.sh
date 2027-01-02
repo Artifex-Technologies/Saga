@@ -187,10 +187,10 @@ ended() {
 stop() { ctl pen-out > /dev/null 2>&1; ctl close "$id"; ended 0; }
 
 # where the toolbar's buttons are in a window at 100,60
-PEN="170 137" PENCIL="210 137" MARKER="259 137" HIGHLIGHTER="321 137" ERASER="381 137" LINE="467 137" VIEW="222 110"
+PEN="170 137" PENCIL="210 137" MARKER="259 137" HIGHLIGHTER="321 137" ERASER="381 137" LINE="467 137" VIEW="252 110"
 draw_on() { seen "the bar is there" 'any(light(x, 137) > 150 for x in range(112, 140))'; ctl key ctrl+shift+d; seen "Draw is on" 'lit(126, 137) and lit(170, 137)'; }
 
-MENU='(im.getpixel((395, 370)) != im.getpixel((450, 370)))'
+MENU='(im.getpixel((400, 370)) != im.getpixel((480, 370)))'
 menu() { tap $VIEW "the View menu is open" "$MENU"; }
 
 # ------------------------------------------------------------------ the cases
@@ -250,7 +250,7 @@ switch() {
     start; until_ "without Draw the pen is not Saga's" let_go; draw_on
     near 500 400; in_hand; until_ "read by its own thread" eval '! let_go'
     menu; keep -menu
-    tap 283 243 "Draw is off, by the menu" 'not lit(170, 137)'
+    tap 320 243 "Draw is off, by the menu" 'not lit(170, 137)'
     ctl pen-move 500 400 0; until_ "the pen is the desktop's again" let_go; until_ "and its pointer" look 'default$'
     stroke 420 300 720 300 50 50
     ctl key ctrl+shift+d; seen "Draw is on" 'lit(126, 137)'; in_hand
@@ -321,8 +321,8 @@ moved() {
 palm() {
     start; draw_on
     near 500 400; in_hand
-    menu; tap 285 267 "the menu has closed" "not $MENU"
-    menu; seen "Draw with finger is ticked" 'any(light(x, 267) > 100 for x in range(214, 226))'
+    menu; tap 320 267 "the menu has closed" "not $MENU"
+    menu; seen "Draw with finger is ticked" 'any(light(x, 267) > 100 for x in range(249, 258))'
     ctl key Escape; seen "the menu has closed again" "not $MENU"; ctl pen-move 600 400 0; in_hand
     hand() { local i; ctl touch-down "$1" "$2" "$3"; for i in 1 2 3 4 5 6 7 8; do ctl touch-move "$1" $(($2 + i * 20)) "$3"; done; }
     hand 0 700 500; hand 1 720 560

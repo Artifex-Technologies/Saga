@@ -523,13 +523,22 @@ impl Session {
         self.touch();
     }
 
-    /// The file `old` was moved or renamed to `new` (from the sidebar): its tab follows it.
+    /// The file `old` was moved or renamed to `new` (from the sidebar): its tab follows it. A tab with nothing on its page, or whose
+    /// drawing could not be read, looks for the drawing of its new name (a page whose last change is still to be written stays).
     pub fn moved(&mut self, old: &Path, new: &Path) {
         let old = crate::library::real(old);
         let mut changed = false;
         for t in self.tabs.iter_mut().chain(self.closed.as_mut().map(|c| &mut c.tab)) {
             if t.path.as_deref().is_some_and(|p| crate::library::real(p) == old) {
                 t.path = Some(new.to_path_buf());
+                let blank = t.sheet.as_ref().is_none_or(ink::Sheet::is_empty) && !t.ink_failed;
+                if blank || t.ink_error.is_some() {
+                    let (sheet, error) = load_ink(Some(new));
+                    t.ink_error = error;
+                    if let Some(sheet) = sheet.filter(|_| blank) {
+                        t.sheet = Some(sheet);
+                    }
+                }
                 changed = true;
             }
         }
