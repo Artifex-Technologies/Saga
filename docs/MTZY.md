@@ -20,7 +20,8 @@ read or write it. The code that reads and writes it is `src/mtzy.rs` (the contai
   first one drawn on takes `x.mtzy`, and the other one's drawing is `x.txt.mtzy` (or `x.md.mtzy`): the note's whole name, which
   always belongs to that note.
 - **Moved or renamed.** Moving, copying or renaming a note in Saga takes its `.mtzy` along, renames it with the note and
-  rewrites the manifest's file name. If another program renamed both the note and its `.mtzy` (so the manifest names a file
+  rewrites the manifest's file name. Where another drawing has that name already, or the manifest can't be written, the note's
+  drawing gets the note's whole name (`x.md.mtzy`). If another program renamed both the note and its `.mtzy` (so the manifest names a file
   that is no longer there), the note takes it back, unless a second note of the same name lies beside it. A note moved without
   its `.mtzy` loses nothing: they join again when they are side by side.
 - **Opened by itself.** The desktop knows the type (`application/x-yggdrasil-mtzy`, a kind of zip, glob `*.mtzy`;

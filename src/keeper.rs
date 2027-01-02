@@ -258,13 +258,15 @@ impl Keeper {
 
     /// `flush` for every note.
     pub fn flush_all(&self) {
-        let notes: Vec<PathBuf> = {
-            let q = self.0.lock();
-            q.waiting.iter().map(|w| w.page.note.clone()).chain(q.writing.clone()).collect()
-        };
-        for n in notes {
+        for n in self.notes() {
             let _ = self.flush(&n);
         }
+    }
+
+    /// The notes whose pages are not on the disk yet.
+    pub fn notes(&self) -> Vec<PathBuf> {
+        let q = self.0.lock();
+        q.waiting.iter().map(|w| w.page.note.clone()).chain(q.writing.clone()).collect()
     }
 
     /// Nothing is written until the answer is dropped: files change their names or places.

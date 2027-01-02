@@ -104,10 +104,49 @@ pub fn suggested_name(title: &str) -> String {
     format!("{}.txt", if base.is_empty() { "Untitled" } else { base })
 }
 
+/// The kinds of pictures a page takes, by the ending of their names.
+const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
+
+pub fn is_picture(p: &Path) -> bool {
+    p.extension().is_some_and(|e| PICTURES.iter().any(|k| e.eq_ignore_ascii_case(k)))
+}
+
+/// What the file chooser is asked for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Choose<'a> {
+    /// Notes to open.
+    Open,
+    /// Pictures for a page.
+    Pictures,
+    /// Where to save: the name offered, and the folder it begins in.
+    Save(&'a str, Option<&'a Path>),
+}
+
+/// A choice in the chooser's list of file types, as the portal takes it: its name, and its patterns (0) and MIME types (1).
+type Filter = (&'static str, Vec<(u32, String)>);
+
+impl Choose<'_> {
+    /// The chooser opens with the first.
+    fn filters(self) -> Vec<Filter> {
+        let globs = |ends: &[&str]| ends.iter().map(|e| (0, format!("*.{e}"))).collect::<Vec<_>>();
+        let first = match self {
+            // (no types: image/jpeg is *.jfif as well, which a page doesn't take; but a chooser may tell *.png from *.PNG)
+            Choose::Pictures => {
+                let capitals = PICTURES.map(str::to_uppercase);
+                ("Pictures", [globs(&PICTURES), globs(&capitals.each_ref().map(String::as_str))].concat())
+            }
+            _ => {
+                let types = ["text/plain", "text/markdown"].map(|t| (1, t.to_string()));
+                ("Text and Markdown", [globs(&["txt", "md", "markdown"]), types.to_vec()].concat())
+            }
+        };
+        vec![first, ("All files", vec![(0, "*".into())])]
+    }
+}
+
 /// The desktop's file chooser (the FileChooser portal; in Yggdrasil it is Minos), as the Event Viewer asks it:
-/// `OpenFile` for files to open, or `SaveFile` (given a name and a folder) for where to save. The files chosen; none when it
-/// was cancelled.
-pub fn choose(save: Option<(&str, Option<&Path>)>) -> Result<Vec<PathBuf>, String> {
+/// `OpenFile` for files to open, or `SaveFile` for where to save. The files chosen; none when it was cancelled.
+pub fn choose(what: Choose) -> Result<Vec<PathBuf>, String> {
     use std::collections::HashMap;
     use zbus::zvariant::{OwnedValue, Value};
     let failed = |e: zbus::Error| format!("Couldn't use the file chooser: {e}");
@@ -118,15 +157,11 @@ pub fn choose(save: Option<(&str, Option<&Path>)>) -> Result<Vec<PathBuf>, Strin
     let proxy =
         zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", request, "org.freedesktop.portal.Request").map_err(failed)?;
     let mut answers = proxy.receive_signal("Response").map_err(failed)?;
-    let filters: Vec<(&str, Vec<(u32, &str)>)> = vec![
-        ("Text and Markdown", vec![(0, "*.txt"), (0, "*.md"), (0, "*.markdown"), (1, "text/plain"), (1, "text/markdown")]),
-        ("All files", vec![(0, "*")]),
-    ];
     let mut opts: HashMap<&str, Value> = HashMap::new();
     opts.insert("handle_token", Value::from(token.as_str()));
-    opts.insert("filters", Value::from(filters));
-    let (method, title) = match save {
-        Some((name, folder)) => {
+    opts.insert("filters", Value::from(what.filters()));
+    let (method, title) = match what {
+        Choose::Save(name, folder) => {
             opts.insert("current_name", Value::from(name));
             if let Some(f) = folder {
                 // a byte string ending in NUL, as the portal takes a folder
@@ -134,9 +169,9 @@ pub fn choose(save: Option<(&str, Option<&Path>)>) -> Result<Vec<PathBuf>, Strin
             }
             ("SaveFile", "Save as")
         }
-        None => {
+        Choose::Open | Choose::Pictures => {
             opts.insert("multiple", Value::from(true));
-            ("OpenFile", "Open")
+            ("OpenFile", if what == Choose::Open { "Open" } else { "Add pictures" })
         }
     };
     conn.call_method(
@@ -243,6 +278,22 @@ mod tests {
         fs::write(&p, [0xff, 0xfe, 0x41]).unwrap();
         assert!(read(&p).err().unwrap().contains("isn't plain text"));
         assert!(read(&d.0).err().unwrap().contains("it's a folder"));
+    }
+
+    /// "Picture…" opens the chooser with the pictures shown, in every kind a page takes; everything else with the notes.
+    #[test]
+    fn the_chooser_shows_what_is_looked_for() {
+        let names = |c: Choose| c.filters().into_iter().map(|f| f.0).collect::<Vec<_>>();
+        assert_eq!(names(Choose::Pictures), ["Pictures", "All files"]);
+        assert_eq!(names(Choose::Open), ["Text and Markdown", "All files"]);
+        assert_eq!(names(Choose::Save("x.txt", None)), ["Text and Markdown", "All files"]);
+        // (and nothing that a page doesn't take)
+        let shown = Choose::Pictures.filters().remove(0).1;
+        assert!(shown.iter().all(|(kind, p)| *kind == 0 && is_picture(Path::new(&p.replace('*', "x")))), "{shown:?}");
+        assert!(PICTURES.iter().all(|e| [e.to_string(), e.to_uppercase()].iter().all(|e| shown.contains(&(0, format!("*.{e}"))))));
+        assert!(is_picture(Path::new("PHOTO.JPG")) && !is_picture(Path::new("notes.md")) && !is_picture(Path::new("png")));
+        let signature = zbus::zvariant::Value::from(Choose::Pictures.filters()).value_signature().to_string();
+        assert_eq!(signature, "a(sa(us))", "as the portal takes them");
     }
 
     #[test]

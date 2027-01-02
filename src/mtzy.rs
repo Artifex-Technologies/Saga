@@ -99,7 +99,7 @@ pub fn short_of(note: &Path) -> PathBuf {
 }
 
 /// `Name.ext.mtzy` beside `note`.
-fn full_of(note: &Path) -> PathBuf {
+pub fn full_of(note: &Path) -> PathBuf {
     note.with_file_name(format!("{}.{EXT}", name_of(note)))
 }
 

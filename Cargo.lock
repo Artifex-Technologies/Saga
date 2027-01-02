@@ -4434,7 +4434,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 [[package]]
 name = "yggdrasil-conf"
 version = "0.1.0"
-source = "git+https://github.com/Artifex-Technologies/Yggdrasil?rev=82d249ceb9dc40c04788b6efcdad9d21542c6fc2#82d249ceb9dc40c04788b6efcdad9d21542c6fc2"
+source = "git+https://github.com/Artifex-Technologies/Yggdrasil?rev=06078909e405280020c5e8fc254cefbb358f12c4#06078909e405280020c5e8fc254cefbb358f12c4"
 dependencies = [
  "libc",
 ]
@@ -4442,7 +4442,7 @@ dependencies = [
 [[package]]
 name = "yggdrasil-tags"
 version = "0.1.0"
-source = "git+https://github.com/Artifex-Technologies/Yggdrasil?rev=82d249ceb9dc40c04788b6efcdad9d21542c6fc2#82d249ceb9dc40c04788b6efcdad9d21542c6fc2"
+source = "git+https://github.com/Artifex-Technologies/Yggdrasil?rev=06078909e405280020c5e8fc254cefbb358f12c4#06078909e405280020c5e8fc254cefbb358f12c4"
 dependencies = [
  "libc",
  "serde",
@@ -4453,7 +4453,7 @@ dependencies = [
 [[package]]
 name = "yggdrasil-ui"
 version = "0.1.0"
-source = "git+https://github.com/Artifex-Technologies/Yggdrasil?rev=82d249ceb9dc40c04788b6efcdad9d21542c6fc2#82d249ceb9dc40c04788b6efcdad9d21542c6fc2"
+source = "git+https://github.com/Artifex-Technologies/Yggdrasil?rev=06078909e405280020c5e8fc254cefbb358f12c4#06078909e405280020c5e8fc254cefbb358f12c4"
 dependencies = [
  "eframe",
  "egui",
@@ -4471,7 +4471,7 @@ dependencies = [
 [[package]]
 name = "yggdrasil-wm"
 version = "0.1.0"
-source = "git+https://github.com/Artifex-Technologies/Yggdrasil?rev=82d249ceb9dc40c04788b6efcdad9d21542c6fc2#82d249ceb9dc40c04788b6efcdad9d21542c6fc2"
+source = "git+https://github.com/Artifex-Technologies/Yggdrasil?rev=06078909e405280020c5e8fc254cefbb358f12c4#06078909e405280020c5e8fc254cefbb358f12c4"
 dependencies = [
  "yggdrasil-conf",
 ]
