@@ -58,18 +58,22 @@ pub enum Tool {
 impl Tool {
     /// Each tool, its name on the toolbar and what it does.
     pub const ALL: [(Tool, &'static str, &'static str); 12] = [
-        (Tool::Pen, "Pen", "Pen: a line that a pen makes thicker as you press harder"),
-        (Tool::Pencil, "Pencil", "Pencil: a thinner, lighter line; with a pen, darker as you press harder and broad when you tilt it"),
-        (Tool::Marker, "Marker", "Marker: a broad line"),
-        (Tool::Highlighter, "Highlighter", "Highlighter: a broad see-through line under the text"),
-        (Tool::Eraser, "Eraser", "Eraser: whole strokes, or the part of a stroke it passes over"),
-        (Tool::Lasso, "Lasso", "Lasso: draw round ink to select it, then drag it or its corners; drag a picture or its corners"),
-        (Tool::Line, "Line", "Straight line (or hold the pen still at the end of a stroke)"),
+        (Tool::Pen, "Pen", "Pen: press harder for a thicker line"),
+        (Tool::Pencil, "Pencil", "Pencil: a thin, light line. Press harder to make it darker, or tilt your pen to shade."),
+        (Tool::Marker, "Marker", "Marker: a wide line"),
+        (Tool::Highlighter, "Highlighter", "Highlighter: a wide, see-through line behind the text"),
+        (Tool::Eraser, "Eraser", "Eraser: remove whole strokes or parts of them"),
+        (
+            Tool::Lasso,
+            "Lasso",
+            "Lasso: circle part of your drawing or click a picture to select it. Drag it to move it, or drag a corner to resize it.",
+        ),
+        (Tool::Line, "Line", "Straight line. You can also draw one with the pen and hold still at the end."),
         (Tool::Arrow, "Arrow", "Arrow"),
         (Tool::Rect, "Rectangle", "Rectangle"),
         (Tool::Ellipse, "Ellipse", "Ellipse"),
-        (Tool::Fill, "Fill", "Fill: tap inside a closed shape to fill it with the colour"),
-        (Tool::Text, "Text", "Text: tap the page to put a label there, or a label to change it"),
+        (Tool::Fill, "Fill", "Fill: tap inside a closed shape to fill it with color"),
+        (Tool::Text, "Text", "Text: tap the page to add a label, or tap a label to edit it"),
     ];
 
     fn kind(self) -> Option<Kind> {
@@ -612,7 +616,7 @@ pub fn show(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, 
         cv.sel_labels.clear();
     }
     paint(ui, laid, sheet, cv, tools, input, pal);
-    pictures(ui, laid, sheet, cv, tools, input, &mut out);
+    pictures(ui, laid, sheet, cv, tools, input, pal, &mut out);
     write_label(ui, laid, sheet, cv, tools, &mut out);
     out
 }
@@ -1386,7 +1390,7 @@ fn picture_shape(ui: &egui::Ui, sheet: &Sheet, p: &Picture, r: Rect, pal: &Palet
                     f,
                     r.center(),
                     egui::Align2::CENTER_CENTER,
-                    format!("Picture not found: {}", p.file),
+                    format!("Couldn't show {}", p.file),
                     FontId::proportional(12.0),
                     pal.dim,
                 )
@@ -1397,7 +1401,17 @@ fn picture_shape(ui: &egui::Ui, sheet: &Sheet, p: &Picture, r: Rect, pal: &Palet
 
 /// The pictures as controls: right-click for their place and Delete; with the Lasso tool, dragged to move them and by their
 /// corners to resize them.
-fn pictures(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, tools: &Tools, input: Input, out: &mut Outcome) {
+#[allow(clippy::too_many_arguments)]
+fn pictures(
+    ui: &mut egui::Ui,
+    laid: &Laid,
+    sheet: &mut Sheet,
+    cv: &mut Canvas,
+    tools: &Tools,
+    input: Input,
+    pal: &Palette,
+    out: &mut Outcome,
+) {
     let lasso = input.draw && tools.in_hand() == Tool::Lasso;
     if input.draw && !lasso {
         return;
@@ -1450,17 +1464,12 @@ fn pictures(ui: &mut egui::Ui, laid: &Laid, sheet: &mut Sheet, cv: &mut Canvas, 
                 Some((_, f)) => Rect::from_min_size(r.min, r.size() * f),
                 None => r,
             };
-            ui.painter().rect_stroke(
-                shown.expand(2.0),
-                2.0,
-                egui::Stroke::new(1.5, ui.visuals().selection.stroke.color),
-                egui::StrokeKind::Outside,
-            );
+            ui.painter().rect_stroke(shown.expand(2.0), 2.0, egui::Stroke::new(1.5, pal.accent), egui::StrokeKind::Outside);
             for (i, c) in corners(shown).into_iter().enumerate() {
                 let h = Rect::from_center_size(c, vec2(HANDLE, HANDLE));
                 let hr =
                     ui.interact(h, ui.scope_id().with(("notes-picture-corner", k, i)), Sense::drag()).accessible_name("Resize the picture");
-                ui.painter().rect_filled(h.shrink(2.0), 2.0, ui.visuals().selection.stroke.color);
+                ui.painter().rect_filled(h.shrink(2.0), 2.0, pal.accent);
                 if hr.dragged() {
                     if let Some(at) = hr.interact_pointer_pos() {
                         let cs = corners(r);

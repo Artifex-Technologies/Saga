@@ -390,9 +390,9 @@ pub enum Place {
 
 impl Place {
     pub const ALL: [(Place, &'static str, &'static str); 5] = [
-        (Place::Inline, "inline", "In line"),
-        (Place::Left, "left", "Wrapped, on the left"),
-        (Place::Right, "right", "Wrapped, on the right"),
+        (Place::Inline, "inline", "In line with the text"),
+        (Place::Left, "left", "Left of the text"),
+        (Place::Right, "right", "Right of the text"),
         (Place::Behind, "behind", "Behind the text"),
         (Place::Front, "front", "In front of the text"),
     ];

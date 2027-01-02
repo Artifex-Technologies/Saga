@@ -349,7 +349,7 @@ impl Session {
             path
         };
         if path.to_str().is_none() {
-            return Err(format!("{}: Notes cannot keep a file name that is not UTF-8", path.display()));
+            return Err(format!("Couldn't open {}: its name isn't UTF-8", path.display()));
         }
         let same = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let want = same(path);

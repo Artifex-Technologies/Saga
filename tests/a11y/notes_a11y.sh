@@ -172,7 +172,7 @@ part "the Edit menu with the page selected" "button Copy Ctrl\+C" "button Select
 press "Copy Ctrl+C"
 
 press "Draw"
-part "the drawing tools" "on Draw" "on Pen" "button Eraser" "button Lasso" "button Ruler" "button Picture…" "on Colour: Ink" "button Colour: Red"
+part "the drawing tools" "on Draw" "on Pen" "button Eraser" "button Lasso" "button Ruler" "button Picture…" "on Color: Ink" "button Color: Red"
 press "Edit"
 part "the Edit menu while drawing" "button Paste picture Ctrl\+V"
 lacks "Cut Ctrl\+X" "Copy Ctrl\+C" "Select all Ctrl\+A"
@@ -210,7 +210,7 @@ press "View"
 menu "Edit" "Replace Ctrl+H"
 part "Find and Replace" "entry Find" "entry Replace with" "button Hide replace"
 ctl key ctrl+h; ctl type the
-part "with matches" "label 1 of [0-9]+" "button Previous match" "button Next match" "button Replace" "button Replace All"
+part "with matches" "label 1 of [0-9]+" "button Previous match" "button Next match" "button Replace" "button Replace all"
 ctl key Escape
 
 # another program writes the note while the window stays in front: what is typed then does not go over it

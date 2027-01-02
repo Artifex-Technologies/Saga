@@ -22,6 +22,7 @@ use eframe::egui::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use yggdrasil_tags::{Colour, Registry, Tag};
+use yggdrasil_ui::smallwin;
 use yggdrasil_ui::theme::Palette;
 use yggdrasil_ui::widgets::{self, Glyph};
 
@@ -247,7 +248,7 @@ fn folder_row(ui: &mut egui::Ui, pal: &Palette, name: &str, depth: usize, select
     painter.line_segment([egui::pos2(c.x - 6.0, c.y - 6.0), egui::pos2(c.x - 1.0, c.y - 6.0)], ink);
     painter.line_segment([egui::pos2(c.x - 1.0, c.y - 6.0), egui::pos2(c.x, c.y - 4.0)], ink);
     painter.text(egui::pos2(x + 20.0, rect.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), pal.text);
-    resp.on_hover_text("Click to list its notes; drop a note here to move it here")
+    resp.on_hover_text("Click to see its notes, or drop a note here to move it")
 }
 
 /// A tag in the Tags section: its dot, its name and how many notes have it; a click lists them.
@@ -273,7 +274,7 @@ fn tag_row(ui: &mut egui::Ui, pal: &Palette, name: &str, colour: Option<Colour>,
         egui::FontId::proportional(12.0),
         pal.dim,
     );
-    resp.on_hover_text("Click to list its notes")
+    resp.on_hover_text("Click to see its notes")
 }
 
 fn heading(ui: &mut egui::Ui, pal: &Palette, text: &str) {
@@ -285,7 +286,7 @@ impl App {
     /// listed note's name and first line.
     pub(crate) fn refresh_library(&mut self) {
         if let Err(e) = self.lib.prune() {
-            self.say(format!("The sidebar's list could not be kept: {e}"));
+            self.say(format!("Couldn't save the sidebar's lists: {e}"));
         }
         let side = &mut self.side;
         side.folders = self.lib.folders();
@@ -394,7 +395,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.horizontal(|ui| {
                 let r = ui.add(TextEdit::singleline(&mut side.query).hint_text("Search").desired_width(ui.available_width() - 30.0));
-                r.accessible_name("Search notes").on_hover_text("Notes by name or text");
+                r.accessible_name("Search notes").on_hover_text("Search by name or text");
                 if !side.query.is_empty() && widgets::icon_button(ui, pal, Glyph::Close, "Clear search", "Clear search").clicked() {
                     side.query.clear();
                 }
@@ -402,15 +403,15 @@ impl App {
             ui.add_space(4.0);
             let new_note = ui.add(Button::new("New note").min_size(vec2(ui.available_width(), 26.0)));
             let into = side.folder.as_deref().map(|f| folder_label(&lib.root, f)).unwrap_or_else(|| "Notes".into());
-            if new_note.on_hover_text(format!("A new Markdown note in {into}, saved as you type")).clicked() {
+            if new_note.on_hover_text(format!("Create a Markdown note in {into}. It's saved as you type.")).clicked() {
                 out.push(Side::NewNote);
             }
             ScrollArea::vertical().id_salt("sidebar-lists").auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space(8.0);
                 if let Some(found) = &found {
-                    heading(ui, pal, "Found");
+                    heading(ui, pal, "Results");
                     if found.is_empty() {
-                        ui.label(RichText::new("No notes have that").color(pal.dim));
+                        ui.label(RichText::new("No notes found").color(pal.dim));
                     }
                     for (p, pv) in found {
                         let date = when(pv.modified, now);
@@ -434,14 +435,14 @@ impl App {
                     if !recent.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
                             let r = ui.add(Button::new(RichText::new("Clear all history").size(12.0)).frame(false));
-                            if r.on_hover_text("Empty Recent (asks first; no file is touched)").clicked() {
+                            if r.on_hover_text("Clear the Recent list. Your files stay where they are.").clicked() {
                                 out.push(Side::AskClear);
                             }
                         });
                     }
                 });
                 if recent.is_empty() {
-                    ui.label(RichText::new("Notes and files opened here show up here").size(12.5).color(pal.dim));
+                    ui.label(RichText::new("Notes and files you open show up here").size(12.5).color(pal.dim));
                 }
                 for (p, pv, opened) in &recent {
                     let date = when(*opened, now);
@@ -453,7 +454,7 @@ impl App {
                     heading(ui, pal, "Folders");
                     ui.with_layout(Layout::right_to_left(Align::Max), |ui| {
                         let r = ui.add(Button::new(RichText::new("New folder").size(12.0)).frame(false));
-                        if r.on_hover_text(format!("A new folder in {into}")).clicked() {
+                        if r.on_hover_text(format!("Create a folder in {into}")).clicked() {
                             out.push(Side::AskFolder);
                         }
                     });
@@ -463,7 +464,7 @@ impl App {
                         .chain(folders.iter().map(|(f, d)| (f.clone(), d + 1, false)))
                         .collect()
                 } else {
-                    ui.label(RichText::new("The Notes folder is made with the first note").size(12.5).color(pal.dim));
+                    ui.label(RichText::new("Your Notes folder is created with your first note").size(12.5).color(pal.dim));
                     vec![]
                 };
                 for (f, depth, is_root) in rows {
@@ -519,75 +520,55 @@ impl App {
     }
 
     /// The question over the window, if one is asked. Its answer is returned.
-    pub(crate) fn dialog(&mut self, ctx: &egui::Context, pal: &Palette) -> Vec<Side> {
-        let mut out = vec![];
+    pub(crate) fn dialog(&mut self, ctx: &egui::Context, pal: &Palette) -> Option<Side> {
         let root = self.lib.root.clone();
-        let Some(d) = &mut self.side.dialog else { return out };
-        let frame = Frame::popup(&ctx.global_style()).fill(pal.strip).inner_margin(Margin::same(16)).corner_radius(10);
-        let shown = egui::Modal::new(egui::Id::unique("notes-dialog")).frame(frame).show(ctx, |ui| {
-            ui.set_max_width(420.0);
-            ui.spacing_mut().item_spacing.y = 10.0;
-            match d {
+        let d = self.side.dialog.as_mut()?;
+        let renaming = matches!(d, Dialog::Rename { .. });
+        let title = match d {
+            Dialog::Rename { .. } => "Rename".into(),
+            Dialog::NewFolder { .. } => "New folder".into(),
+            Dialog::Clear => "Clear all history?".into(),
+            Dialog::Outside { src, dest } => {
+                let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                format!("Move {name} to {}?", folder_label(&root, dest))
+            }
+        };
+        let id = egui::Id::unique("notes-dialog");
+        // (a question without a field takes the keyboard as it opens: what is typed does not go into the note behind it)
+        let opens = !ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, id)));
+        let cancel = || smallwin::quiet("Cancel", Side::Cancel);
+        let mut answer = None;
+        let shown = smallwin::window(id, title).show(ctx, |ui| {
+            let line = match d {
                 Dialog::Rename { path, name, focus } | Dialog::NewFolder { parent: path, name, focus } => {
-                    let renaming = path.is_file();
-                    ui.label(RichText::new(if renaming { "Rename" } else { "New folder" }).size(16.0).strong());
-                    let r = ui.add(TextEdit::singleline(name).desired_width(380.0)).accessible_name("Name");
+                    let r = ui.add(TextEdit::singleline(name).desired_width(f32::INFINITY)).accessible_name("Name");
                     if std::mem::take(focus) {
                         r.request_focus();
                     }
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    ui.horizontal(|ui| {
-                        let ok = ui.add(Button::new(if renaming { "Rename" } else { "Create" }));
-                        if ok.clicked() || enter {
-                            out.push(if renaming {
-                                Side::Rename(path.clone(), name.clone())
-                            } else {
-                                Side::NewFolder(path.clone(), name.clone())
-                            });
-                        }
-                        if ui.button("Cancel").clicked() {
-                            out.push(Side::Cancel);
-                        }
-                    });
+                    let (path, name) = (path.clone(), name.clone());
+                    let (words, done) =
+                        if renaming { ("Rename", Side::Rename(path, name)) } else { ("Create", Side::NewFolder(path, name)) };
+                    answer = enter.then(|| done.clone());
+                    vec![cancel(), smallwin::main(words, done)]
                 }
                 Dialog::Clear => {
-                    ui.label(RichText::new("Clear all history?").size(16.0).strong());
-                    ui.label("Recent is emptied. No file is touched: the notes and files stay where they are.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Clear").clicked() {
-                            out.push(Side::Clear);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            out.push(Side::Cancel);
-                        }
-                    });
+                    ui.label("This clears the Recent list. Your notes and files stay where they are.");
+                    vec![cancel().focus(opens), smallwin::dangerous("Clear", Side::Clear)]
                 }
                 Dialog::Outside { src, dest } => {
-                    let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let lives = src.parent().map(|p| p.display().to_string()).unwrap_or_default();
-                    ui.label(RichText::new(format!("Move {name} into {}?", folder_label(&root, dest))).size(16.0).strong());
                     ui.label(format!(
-                        "{name} lives in {lives}, outside the Notes folder. Move takes it (and its pictures) out of there; Copy \
-                         instead leaves it where it is and puts a copy in the folder."
+                        "It's in {lives}, outside your Notes folder. You can move it with its pictures and drawing, or copy it and leave \
+                         the original where it is."
                     ));
-                    ui.horizontal(|ui| {
-                        if ui.button("Move").clicked() {
-                            out.push(Side::Relocate(src.clone(), dest.clone(), Mode::Move));
-                        }
-                        if ui.button("Copy instead").clicked() {
-                            out.push(Side::Relocate(src.clone(), dest.clone(), Mode::Copy));
-                        }
-                        if ui.button("Cancel").clicked() {
-                            out.push(Side::Cancel);
-                        }
-                    });
+                    let to = |mode| Side::Relocate(src.clone(), dest.clone(), mode);
+                    vec![smallwin::aside("Copy instead", to(Mode::Copy)), cancel().focus(opens), smallwin::main("Move", to(Mode::Move))]
                 }
-            }
+            };
+            answer = smallwin::answers(ui, pal, line).or(answer.take());
         });
-        if out.is_empty() && shown.should_close() {
-            out.push(Side::Cancel);
-        }
-        out
+        answer.or(shown.is_some_and(|s| s.escaped).then_some(Side::Cancel))
     }
 
     pub(crate) fn side_act(&mut self, a: Side) {
@@ -605,7 +586,7 @@ impl App {
                     }
                     self.focus_editor = true;
                 }
-                Err(e) => self.say(format!("No new note: {e}")),
+                Err(e) => self.say(format!("Couldn't create a note: {e}")),
             },
             Side::Select(f) => {
                 self.side.folder = if self.side.folder.as_ref() == Some(&f) { None } else { Some(f) };
@@ -668,9 +649,9 @@ impl App {
             Side::Tag(p, name, on) => {
                 let r = if on { self.lib.tags.add(&p, &name) } else { self.lib.tags.remove(&p, &name) };
                 if let Err(e) = r {
-                    let what = if on { "tagged" } else { "untagged" };
+                    let what = if on { "add the tag to" } else { "remove the tag from" };
                     let file = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.say(format!("{file} could not be {what}: {e}"));
+                    self.say(format!("Couldn't {what} {file}: {e}"));
                 }
                 self.side.stale = true;
             }
@@ -683,7 +664,7 @@ impl App {
 
     fn kept(&mut self, r: std::io::Result<()>) {
         if let Err(e) = r {
-            self.say(format!("The sidebar's list could not be kept: {e}"));
+            self.say(format!("Couldn't save the sidebar's lists: {e}"));
         }
         self.side.stale = true;
     }
@@ -850,7 +831,7 @@ impl RowMenu<'_> {
                 let id = egui::Id::unique("notes-new-tag").with(p);
                 let mut typed: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
                 let r = ui.add(TextEdit::singleline(&mut typed).hint_text("New tag").desired_width(170.0)).accessible_name("New tag");
-                let r = r.on_hover_text("Type a tag's name and press Enter");
+                let r = r.on_hover_text("Type a name and press Enter");
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     if let Some(name) = yggdrasil_tags::clean(&typed) {
                         out.push(Side::Tag(p.to_path_buf(), name, true));

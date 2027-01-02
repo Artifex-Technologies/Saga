@@ -214,13 +214,13 @@ impl Library {
     pub fn new_folder(&self, parent: &Path, name: &str) -> Result<PathBuf, String> {
         let name = clean_name(name);
         if name.is_empty() {
-            return Err("A folder needs a name".into());
+            return Err("Enter a name for the folder".into());
         }
-        fs::create_dir_all(parent).map_err(|e| format!("Cannot make {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
         let dir = parent.join(&name);
         fs::create_dir(&dir).map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => format!("There is already a {name} here"),
-            _ => format!("Cannot make {name}: {e}"),
+            io::ErrorKind::AlreadyExists => format!("{name} already exists. Choose another name."),
+            _ => format!("Couldn't create {name}: {e}"),
         })?;
         Ok(dir)
     }
@@ -265,12 +265,12 @@ impl Library {
         let new = if stem_of(path) == base { path.to_path_buf() } else { unique(dir, &base, &ext_of(path), Some(path)) };
         let unnamed = real(path);
         if new != path {
-            rename_with_assets(path, &new, &self.tags).map_err(|e| format!("Cannot name the note: {e}"))?;
+            rename_with_assets(path, &new, &self.tags)?;
             self.renamed(path, &new);
         }
         let named = real(&new);
         self.data.unnamed.retain(|u| *u != unnamed && *u != named);
-        self.save().map_err(|e| e.to_string())?;
+        self.save().map_err(|e| format!("Couldn't save the sidebar's lists: {e}"))?;
         Ok((new != path).then_some(new))
     }
 
@@ -279,7 +279,7 @@ impl Library {
     pub fn rename(&mut self, path: &Path, name: &str) -> Result<PathBuf, String> {
         let name = clean_name(name);
         if name.is_empty() {
-            return Err("A note needs a name".into());
+            return Err("Enter a name for the note".into());
         }
         let ext = ext_of(path);
         let file = if Path::new(&name).extension().is_some() || ext.is_empty() { name.clone() } else { format!("{name}.{ext}") };
@@ -289,13 +289,13 @@ impl Library {
         }
         // a different case of the same name is the same file on some disks: only a real other file is refused
         if new.exists() && !same_file(&new, path) {
-            return Err(format!("There is already a {file} here"));
+            return Err(format!("{file} already exists. Choose another name."));
         }
         let unnamed = real(path);
-        rename_with_assets(path, &new, &self.tags).map_err(|e| format!("Cannot rename: {e}"))?;
+        rename_with_assets(path, &new, &self.tags)?;
         self.data.unnamed.retain(|u| *u != unnamed);
         self.renamed(path, &new);
-        self.save().map_err(|e| e.to_string())?;
+        self.save().map_err(|e| format!("Couldn't save the sidebar's lists: {e}"))?;
         Ok(new)
     }
 
@@ -515,16 +515,19 @@ fn copy_path(from: &Path, to: &Path, tags: &Tags) -> io::Result<()> {
 }
 
 /// A note renamed in its folder, its assets folder and its drawing with it, and the note's links into that folder rewritten.
-fn rename_with_assets(from: &Path, to: &Path, tags: &Tags) -> io::Result<()> {
+fn rename_with_assets(from: &Path, to: &Path, tags: &Tags) -> Result<(), String> {
+    let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // (the note itself has its new name by then)
+    let partly = |e: io::Error| format!("Couldn't rename all of {name}: {e}");
     let links = pictures_of(from);
     let drawing = drawing_of(from);
-    move_path(from, to, tags)?;
+    move_path(from, to, tags).map_err(|e| format!("Couldn't rename {name}: {e}"))?;
     let assets = assets_of(from);
     if assets.is_dir() {
-        move_path(&assets, &assets_of(to), tags)?;
+        move_path(&assets, &assets_of(to), tags).map_err(partly)?;
     }
-    carry_drawing(drawing, to, Mode::Move, tags)?;
-    rewrite(to, from, &links, false).map_err(io::Error::other)
+    carry_drawing(drawing, to, Mode::Move, tags).map_err(partly)?;
+    rewrite(to, from, &links, false)
 }
 
 /// The container of the note at `note` that goes where it goes, and whether it can be read: its own, or one that cannot be
@@ -544,8 +547,8 @@ fn carry_drawing(drawing: Option<(PathBuf, bool)>, to: &Path, mode: Mode, tags: 
     let dest = match mtzy::find(to) {
         mtzy::Found::Missing { create } => create,
         _ => {
-            let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            return Err(io::Error::other(format!("{name} already has a drawing beside it, so its own stayed where it was")));
+            let why = "its drawing was left behind because there's already another one with that name";
+            return Err(io::Error::other(why));
         }
     };
     match mode {
@@ -567,32 +570,35 @@ fn carry_drawing(drawing: Option<(PathBuf, bool)>, to: &Path, mode: Mode, tags: 
 pub fn relocate(src: &Path, dest: &Path, mode: Mode, outside: bool, tags: &Tags) -> Result<PathBuf, String> {
     let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if !src.is_file() {
-        return Err(format!("{name} is no longer there"));
+        return Err(format!("Couldn't find {name}"));
     }
     if mode == Mode::Move && src.parent().map(real) == Some(real(dest)) {
         return Ok(src.to_path_buf());
     }
-    fs::create_dir_all(dest).map_err(|e| format!("Cannot make {}: {e}", dest.display()))?;
+    fs::create_dir_all(dest).map_err(|e| format!("Couldn't create {}: {e}", dest.display()))?;
     let target = unique(dest, &stem_of(src), &ext_of(src), None);
     let links = pictures_of(src);
-    let failed = |e: io::Error| format!("{name}: {e}");
+    let verb = if mode == Mode::Move { "move" } else { "copy" };
+    let failed = |e: io::Error| format!("Couldn't {verb} {name}: {e}");
+    // (the note itself is there by then)
+    let partly = |e: io::Error| format!("Couldn't {verb} all of {name}: {e}");
     let assets = assets_of(src);
     let drawing = drawing_of(src);
     match mode {
         Mode::Move => {
             move_path(src, &target, tags).map_err(failed)?;
             if assets.is_dir() {
-                move_path(&assets, &assets_of(&target), tags).map_err(failed)?;
+                move_path(&assets, &assets_of(&target), tags).map_err(partly)?;
             }
         }
         Mode::Copy => {
             copy_path(src, &target, tags).map_err(failed)?;
             if assets.is_dir() {
-                copy_path(&assets, &assets_of(&target), tags).map_err(failed)?;
+                copy_path(&assets, &assets_of(&target), tags).map_err(partly)?;
             }
         }
     }
-    carry_drawing(drawing, &target, mode, tags).map_err(failed)?;
+    carry_drawing(drawing, &target, mode, tags).map_err(partly)?;
     rewrite(&target, src, &links, outside)?;
     Ok(target)
 }
@@ -664,10 +670,10 @@ fn rewrite(note: &Path, src: &Path, read: &Option<(files::Read, Vec<Link>)>, out
             let name = match copied.iter().find(|(p, _)| *p == file) {
                 Some((_, n)) => n.clone(),
                 None => {
-                    fs::create_dir_all(&new_assets).map_err(|e| format!("Cannot make {}: {e}", new_assets.display()))?;
+                    fs::create_dir_all(&new_assets).map_err(|e| format!("Couldn't create {}: {e}", new_assets.display()))?;
                     let (stem, ext) = (stem_of(&file), ext_of(&file));
                     let to = unique_plain(&new_assets, &stem, &ext);
-                    fs::copy(&file, &to).map_err(|e| format!("Cannot copy {}: {e}", file.display()))?;
+                    fs::copy(&file, &to).map_err(|e| format!("Couldn't copy {}: {e}", file.display()))?;
                     let n = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     copied.push((file.clone(), n.clone()));
                     n
@@ -993,7 +999,11 @@ mod tests {
         // a new note's name is never one whose container is there
         std::fs::write(l.root.join("Untitled.mtzy"), b"x").unwrap();
         assert_eq!(l.new_note(None).unwrap(), l.root.join("Untitled 2.md"));
-        assert!(back.is_file());
+        // the note has its new name, only its drawing could not follow
+        std::fs::write(l.root.join("Beach.mtzy"), b"x").unwrap();
+        let e = l.rename(&back, "Beach").unwrap_err();
+        assert!(e.starts_with("Couldn't rename all of Away.md: its drawing was left behind"), "{e}");
+        assert!(l.root.join("Beach.md").is_file() && l.root.join("Away.mtzy").is_file());
     }
 
     #[test]
